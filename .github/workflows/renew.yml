@@ -35,7 +35,7 @@ jobs:
           apt_ok=0
           for i in 1 2 3; do
             if sudo apt-get update -o Acquire::Retries=5 \
-              && sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget; then
+              && sudo apt-get install -y xvfb x11-utils fonts-noto-cjk jq wget; then
               apt_ok=1
               break
             fi
@@ -46,14 +46,20 @@ jobs:
             echo "❌ 系统依赖安装失败"
             exit 1
           fi
-          pip install seleniumbase requests pyautogui playwright
+          pip install requests PySocks playwright
+          pw_ok=0
           for i in 1 2 3; do
-            if seleniumbase install chromedriver; then
+            if python3 -m playwright install --with-deps firefox; then
+              pw_ok=1
               break
             fi
-            echo "⚠️ 第 $i/3 次 chromedriver 下载失败, 60 秒后重试..."
+            echo "⚠️ 第 $i/3 次 Playwright Firefox 安装失败, 60 秒后重试..."
             sleep 60
           done
+          if [ "$pw_ok" != "1" ]; then
+            echo "❌ Playwright Firefox 安装失败"
+            exit 1
+          fi
 
       - name: ⚙ 设置代理 (sing-box)
         continue-on-error: true
@@ -70,30 +76,14 @@ jobs:
           SESSION_TOKEN: ${{ secrets.SESSION_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          TS_DEBUG: "1"
         run: |
-          mkdir -p debug
-          echo "--- proxy port check ---"
-          (command -v ss >/dev/null && ss -ltn | grep 1080) || true
-          python3 -m playwright install --with-deps firefox
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 ff_probe.py
-
-      - name: 📦 上传调试现场 (如生成)
-        if: always()
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: debug-dump
-          path: debug/
-          retention-days: 7
-          if-no-files-found: ignore
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 app.py
 
       - name: 🧽 清理进程和临时文件
         if: always()
         run: |
           pkill -f sing-box || true
-          pkill -f chromedriver || true
-          pkill -f chrome || true
+          pkill -f firefox || true
           pkill -f Xvfb || true
           rm -f sing-box sing-box-config.json sing-box.log
 
