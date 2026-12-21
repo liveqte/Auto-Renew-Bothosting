@@ -62,13 +62,6 @@ jobs:
         run: |
           bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
-      - name: 🌐 启用 WARP 网络
-        continue-on-error: true
-        uses: fscarmen/warp-on-actions@v1.3
-        with:
-          stack: dual
-          mode: client
-
       - name: 🚀 运行续期脚本
         env:
           EMAIL: ${{ secrets.EMAIL }}
@@ -79,7 +72,47 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TS_DEBUG: "1"
         run: |
-          IS_PROXY=false PROXY_SERVER= TS_PROBE=1 xvfb-run --auto-servernum python3 app.py
+          mkdir -p debug
+          CHROME_BIN=$(command -v google-chrome || command -v google-chrome-stable || echo /usr/bin/google-chrome)
+          echo "chrome bin: $CHROME_BIN"
+          "$CHROME_BIN" --version || true
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" bash -c '
+            echo "--- proxy port check ---"
+            (command -v ss >/dev/null && ss -ltn | grep 1080) || true
+            run_plain() {
+              local label="$1" proxy="$2" extra=()
+              if [ -n "$proxy" ]; then extra+=(--proxy-server="$proxy"); fi
+              echo "===== plain run: $label proxy=${proxy:-none} ====="
+              "$0" --no-sandbox --disable-dev-shm-usage --user-data-dir=/tmp/plain-$label \
+                --no-first-run --no-default-browser-check \
+                --window-position=20,54 --window-size=1280,840 \
+                "${extra[@]}" "https://browser-compat.turnstile.workers.dev/" >/tmp/plain-$label.log 2>&1 &
+              local pid=$!
+              sleep 10
+              xdotool search --onlyvisible --class chrome getwindowgeometry --shell 2>&1 | head -10 || true
+              scrot debug/plain_${label}_before.png
+              xdotool mousemove 526 573
+              sleep 0.3
+              xdotool click 1
+              echo "$label clicked 1 at 526,573"
+              sleep 5; scrot debug/plain_${label}_t5s.png
+              sleep 5; scrot debug/plain_${label}_t10s.png
+              sleep 5; scrot debug/plain_${label}_t15s.png
+              xdotool mousemove 526 573
+              sleep 0.3
+              xdotool click 1
+              echo "$label clicked 2 at 526,573"
+              sleep 10; scrot debug/plain_${label}_retry_t10s.png
+              sleep 10; scrot debug/plain_${label}_retry_t20s.png
+              tail -20 /tmp/plain-$label.log || true
+              kill $pid 2>/dev/null || true
+              sleep 2
+              pkill -f "plain-$label" || true
+              sleep 1
+            }
+            run_plain direct ""
+            run_plain socks "socks5://127.0.0.1:1080"
+          ' "$CHROME_BIN"
 
       - name: 📦 上传调试现场 (如生成)
         if: always()
