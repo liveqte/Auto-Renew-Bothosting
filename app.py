@@ -1211,7 +1211,8 @@ def main():
     PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
     HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
 
-    sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
+    sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US",
+                 "swiftshader": True, "chromium_arg": "--enable-unsafe-swiftshader"}
 
     if IS_PROXY:
         print(f"🔗 挂载代理: {PROXY_SERVER}")
