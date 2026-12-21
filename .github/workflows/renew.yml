@@ -90,18 +90,24 @@ jobs:
               local pid=$!
               sleep 10
               xdotool search --onlyvisible --class chrome getwindowgeometry --shell 2>&1 | head -10 || true
-              scrot debug/plain_${label}_before.png
-              xdotool mousemove 526 573
+              # --no-sandbox 会触发 56px 高的 infobar 警告条, 先点击其右侧 X 关闭, 恢复与自动化模式一致的视口几何
+              xdotool mousemove 1272 168
               sleep 0.3
               xdotool click 1
-              echo "$label clicked 1 at 526,573"
+              echo "$label closed infobar at 1272,168"
+              sleep 1
+              scrot debug/plain_${label}_before.png
+              xdotool mousemove 525 571
+              sleep 0.3
+              xdotool click 1
+              echo "$label clicked 1 at 525,571"
               sleep 5; scrot debug/plain_${label}_t5s.png
               sleep 5; scrot debug/plain_${label}_t10s.png
               sleep 5; scrot debug/plain_${label}_t15s.png
-              xdotool mousemove 526 573
+              xdotool mousemove 525 571
               sleep 0.3
               xdotool click 1
-              echo "$label clicked 2 at 526,573"
+              echo "$label clicked 2 at 525,571"
               sleep 10; scrot debug/plain_${label}_retry_t10s.png
               sleep 10; scrot debug/plain_${label}_retry_t20s.png
               tail -20 /tmp/plain-$label.log || true
