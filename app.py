@@ -324,16 +324,30 @@ def _locate_turnstile(sb, locate_timeout=10):
 def _cdp_click_turnstile(sb, coords) -> bool:
     """用 CDP 在浏览器视口内派发可信鼠标点击, 不受窗口遮挡/焦点影响"""
     try:
-        x, y = float(coords["cx"]), float(coords["cy"])
-        base = {
-            "x": x, "y": y, "button": "left",
-            "clickCount": 1, "pointerType": "mouse",
-        }
-        for event_type in ("mouseMoved", "mousePressed", "mouseReleased"):
-            cmd = dict(base)
-            cmd["type"] = event_type
-            sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", cmd)
-            time.sleep(0.08)
+        tx, ty = float(coords["cx"]), float(coords["cy"])
+        # 模拟真实鼠标移动轨迹后再按下/松开, 避免瞬移点击被 Turnstile 判定为脚本
+        sx, sy = tx - 48.0, ty - 26.0
+        steps = 6
+        for i in range(1, steps + 1):
+            mx = sx + (tx - sx) * i / steps
+            my = sy + (ty - sy) * i / steps
+            sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": "mouseMoved", "x": mx, "y": my,
+                "button": "none", "buttons": 0, "pointerType": "mouse",
+            })
+            time.sleep(0.04)
+        time.sleep(0.3)
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mousePressed", "x": tx, "y": ty,
+            "button": "left", "buttons": 1, "clickCount": 1,
+            "pointerType": "mouse",
+        })
+        time.sleep(0.12)
+        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+            "type": "mouseReleased", "x": tx, "y": ty,
+            "button": "left", "buttons": 0, "clickCount": 1,
+            "pointerType": "mouse",
+        })
         return True
     except Exception as e:
         print(f"⚠️ CDP 点击 Turnstile 失败: {e}")
@@ -356,25 +370,86 @@ def _gui_click_turnstile(sb, coords) -> bool:
         print(f"⚠️ 底层点击失败: {e}")
         return False
 
-def click_turnstile(sb, use_gui=False) -> bool:
+def click_turnstile(sb, use_gui=False):
     coords = _locate_turnstile(sb)
     if not coords:
         return False
     print(f"🎯 Turnstile 组件 ({coords.get('wx')},{coords.get('wy')} "
           f"{coords.get('ww')}x{coords.get('wh')}) -> 点击 ({coords['cx']},{coords['cy']})")
+    try:
+        js(sb, """
+            if (!window.__tsClickLog) {
+                window.__tsClickLog = [];
+                ['pointerdown','mousedown','mouseup','click','focusin','blur'].forEach(function(t){
+                    window.addEventListener(t, function(ev){
+                        if (window.__tsClickLog.length < 40) {
+                            var el = ev.target;
+                            window.__tsClickLog.push(t + '@' +
+                                Math.round(ev.clientX || 0) + ',' + Math.round(ev.clientY || 0) +
+                                ':' + (el ? (el.tagName + '.' + String(el.className || '').slice(0, 30)) : ''));
+                        }
+                    }, true);
+                });
+            }
+            return true;
+        """, True)
+    except Exception:
+        pass
+    clicked = False
     if not use_gui and _cdp_click_turnstile(sb, coords):
-        return True
-    if _gui_click_turnstile(sb, coords):
-        return True
+        clicked = True
+    elif _gui_click_turnstile(sb, coords):
+        clicked = True
+    if clicked:
+        return coords
     try:
         if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
             print("🖱️ 兜底调用 cdp 点击 ...")
             sb.cdp.click_captcha()
-            return True
+            return coords
         print("⚠️ 当前 SeleniumBase 版本无 sb.cdp.click_captcha")
     except Exception as e:
         print(f"⚠️ click_captcha 出错: {e}")
     return False
+
+def _turnstile_diag(sb, label, cx=None, cy=None):
+    try:
+        if cx is not None and cy is not None:
+            script = """
+                var e = document.elementFromPoint(%d, %d);
+                var ae = document.activeElement;
+                var inp = document.querySelector('input[name="cf-turnstile-response"]');
+                var btn = document.querySelector('button.btn-primary');
+                return JSON.stringify({
+                    at: e ? (e.tagName + '#' + (e.id || '') + '.' + String(e.className || '').slice(0, 60)) : null,
+                    atHtml: e ? e.outerHTML.slice(0, 160) : null,
+                    active: ae ? (ae.tagName + '#' + (ae.id || '') + '.' + String(ae.className || '').slice(0, 60)) : null,
+                    clicks: (window.__tsClickLog || []),
+                    tokenLen: inp ? (inp.value || '').length : -1,
+                    btnDisabled: btn ? !!btn.disabled : null
+                });
+            """ % (int(cx), int(cy))
+        else:
+            script = """
+                return JSON.stringify({
+                    tokenLen: ((document.querySelector('input[name="cf-turnstile-response"]') || {}).value || '').length,
+                    clicks: (window.__tsClickLog || [])
+                });
+            """
+        print(f"   [ts-diag:{label}] {js(sb, script, '{}')}")
+    except Exception as e:
+        print(f"   [ts-diag:{label}] 失败: {e}")
+    try:
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+        sb.save_screenshot(os.path.join(DEBUG_DIR, f"turnstile_{label}.png"))
+    except Exception:
+        pass
+    try:
+        logs = sb.driver.get_log("browser")
+        for entry in (logs or [])[-8:]:
+            print(f"   [browser-log:{label}] {entry.get('level')}: {str(entry.get('message'))[:240]}")
+    except Exception as e:
+        print(f"   [browser-log:{label}] 不可用: {e}")
 
 def solve_turnstile(sb, timeout=100, tag="Turnstile", first_wait=8) -> bool:
     if turnstile_token(sb):
@@ -393,7 +468,13 @@ def solve_turnstile(sb, timeout=100, tag="Turnstile", first_wait=8) -> bool:
             use_gui = (clicks % 2 == 0)
             mode = "GUI兜底" if use_gui else "CDP"
             print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 ({mode})...")
-            click_turnstile(sb, use_gui=use_gui)
+            coords = click_turnstile(sb, use_gui=use_gui)
+            if clicks == 1 and coords:
+                _turnstile_diag(sb, "click1_before", coords["cx"], coords["cy"])
+                time.sleep(1.2)
+                _turnstile_diag(sb, "click1_after1s", coords["cx"], coords["cy"])
+                time.sleep(3.0)
+                _turnstile_diag(sb, "click1_after4s", coords["cx"], coords["cy"])
             next_click = time.time() + 12 + random.uniform(0, 2)
         time.sleep(1.5)
     ok = bool(turnstile_token(sb))
