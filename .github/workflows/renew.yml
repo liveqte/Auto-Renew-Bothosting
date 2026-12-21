@@ -46,7 +46,7 @@ jobs:
             echo "❌ 系统依赖安装失败"
             exit 1
           fi
-          pip install seleniumbase requests pyautogui
+          pip install seleniumbase requests pyautogui playwright
           for i in 1 2 3; do
             if seleniumbase install chromedriver; then
               break
@@ -73,52 +73,10 @@ jobs:
           TS_DEBUG: "1"
         run: |
           mkdir -p debug
-          CHROME_BIN=$(command -v google-chrome || command -v google-chrome-stable || echo /usr/bin/google-chrome)
-          echo "chrome bin: $CHROME_BIN"
-          "$CHROME_BIN" --version || true
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" bash -c '
-            echo "--- proxy port check ---"
-            (command -v ss >/dev/null && ss -ltn | grep 1080) || true
-            run_plain() {
-              local label="$1" proxy="$2" extra=()
-              if [ -n "$proxy" ]; then extra+=(--proxy-server="$proxy"); fi
-              echo "===== plain run: $label proxy=${proxy:-none} ====="
-              "$0" --no-sandbox --disable-dev-shm-usage --user-data-dir=/tmp/plain-$label \
-                --no-first-run --no-default-browser-check \
-                --window-position=20,54 --window-size=1280,840 \
-                "${extra[@]}" "https://browser-compat.turnstile.workers.dev/" >/tmp/plain-$label.log 2>&1 &
-              local pid=$!
-              sleep 10
-              xdotool search --onlyvisible --class chrome getwindowgeometry --shell 2>&1 | head -10 || true
-              # --no-sandbox 会触发 56px 高的 infobar 警告条, 先点击其右侧 X 关闭, 恢复与自动化模式一致的视口几何
-              xdotool mousemove 1272 168
-              sleep 0.3
-              xdotool click 1
-              echo "$label closed infobar at 1272,168"
-              sleep 1
-              scrot debug/plain_${label}_before.png
-              xdotool mousemove 525 571
-              sleep 0.3
-              xdotool click 1
-              echo "$label clicked 1 at 525,571"
-              sleep 5; scrot debug/plain_${label}_t5s.png
-              sleep 5; scrot debug/plain_${label}_t10s.png
-              sleep 5; scrot debug/plain_${label}_t15s.png
-              xdotool mousemove 525 571
-              sleep 0.3
-              xdotool click 1
-              echo "$label clicked 2 at 525,571"
-              sleep 10; scrot debug/plain_${label}_retry_t10s.png
-              sleep 10; scrot debug/plain_${label}_retry_t20s.png
-              tail -20 /tmp/plain-$label.log || true
-              kill $pid 2>/dev/null || true
-              sleep 2
-              pkill -f "plain-$label" || true
-              sleep 1
-            }
-            run_plain direct ""
-            run_plain socks "socks5://127.0.0.1:1080"
-          ' "$CHROME_BIN"
+          echo "--- proxy port check ---"
+          (command -v ss >/dev/null && ss -ltn | grep 1080) || true
+          python3 -m playwright install --with-deps firefox
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 ff_probe.py
 
       - name: 📦 上传调试现场 (如生成)
         if: always()
