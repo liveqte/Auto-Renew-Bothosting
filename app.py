@@ -214,7 +214,7 @@ function findWidget(root) {
         'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
     for (var i = 0; i < els.length; i++) {
         var r = els[i].getBoundingClientRect();
-        if (r.width > 50 && r.height > 20) return els[i];
+        if (r.width >= 150 && r.height >= 25) return els[i];
     }
     var all = root.querySelectorAll('*');
     for (var j = 0; j < all.length; j++) {
@@ -227,18 +227,30 @@ function findWidget(root) {
 }
 function boxFromTokenInput() {
     var el = document.querySelector('input[name="cf-turnstile-response"]');
-    var cur = el ? el.parentElement : null;
-    for (var k = 0; k < 6 && cur; k++) {
+    if (!el) return null;
+    var cur = el.previousElementSibling;
+    if (cur) {
         var r = cur.getBoundingClientRect();
-        if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 140) return cur;
+        if (r.width >= 150 && r.width <= 600 && r.height >= 30 && r.height <= 120) return cur;
+    }
+    cur = el.parentElement;
+    for (var k = 0; k < 4 && cur; k++) {
+        var r2 = cur.getBoundingClientRect();
+        if (r2.width >= 150 && r2.width <= 600 && r2.height >= 30 && r2.height <= 120) return cur;
         cur = cur.parentElement;
     }
     return null;
 }
-var hit = findWidget(document) || boxFromTokenInput();
+var hit = boxFromTokenInput() || findWidget(document);
 if (!hit) return null;
 var hr = hit.getBoundingClientRect();
-return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+// Turnstile 复选框中心约在组件左上角 (20, height/2)
+return {
+    cx: Math.round(hr.x + 20),
+    cy: Math.round(hr.y + hr.height / 2),
+    wx: Math.round(hr.x), wy: Math.round(hr.y),
+    ww: Math.round(hr.width), wh: Math.round(hr.height)
+};
 """
 
 # Turnstile 脚本异步渲染，轮询等待组件出现
@@ -297,20 +309,37 @@ def turnstile_token(sb) -> str:
     token = js(sb, TURNSTILE_TOKEN_JS, "")
     return token if isinstance(token, str) else ""
 
-def _click_turnstile(sb, locate_timeout=10) -> bool:
-    coords = None
+def _locate_turnstile(sb, locate_timeout=10):
     errors = []
     deadline = time.time() + locate_timeout
     while time.time() < deadline:
         coords = js(sb, TS_COORDS_JS, None, errors)
         if coords:
-            break
+            return coords
         time.sleep(1)
-    if not coords:
-        print("⚠️ 无法定位 Turnstile 坐标, 打印现场诊断:")
-        diag_turnstile_dom(sb, errors)
+    print("⚠️ 无法定位 Turnstile 坐标, 打印现场诊断:")
+    diag_turnstile_dom(sb, errors)
+    return None
+
+def _cdp_click_turnstile(sb, coords) -> bool:
+    """用 CDP 在浏览器视口内派发可信鼠标点击, 不受窗口遮挡/焦点影响"""
+    try:
+        x, y = float(coords["cx"]), float(coords["cy"])
+        base = {
+            "x": x, "y": y, "button": "left",
+            "clickCount": 1, "pointerType": "mouse",
+        }
+        for event_type in ("mouseMoved", "mousePressed", "mouseReleased"):
+            cmd = dict(base)
+            cmd["type"] = event_type
+            sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", cmd)
+            time.sleep(0.08)
+        return True
+    except Exception as e:
+        print(f"⚠️ CDP 点击 Turnstile 失败: {e}")
         return False
 
+def _gui_click_turnstile(sb, coords) -> bool:
     try:
         wi = js(sb, "return '' + (window.screenX || 0) + '|' + (window.screenY || 0) + '|' +"
                     " window.outerHeight + '|' + window.innerHeight;", "")
@@ -319,7 +348,7 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         bar = int(parts[2] or 800) - int(parts[3] or 768)
         ax = int(coords["cx"]) + sx
         ay = int(coords["cy"]) + sy + bar
-        print(f"🖱️ 底层点击 Turnstile ({ax}, {ay})")
+        print(f"🖱️ GUI 兜底点击 Turnstile ({ax}, {ay})")
         _xdotool_click(ax, ay)
         time.sleep(3)
         return True
@@ -327,21 +356,19 @@ def _click_turnstile(sb, locate_timeout=10) -> bool:
         print(f"⚠️ 底层点击失败: {e}")
         return False
 
-def click_turnstile(sb) -> bool:
-    if _click_turnstile(sb):
+def click_turnstile(sb, use_gui=False) -> bool:
+    coords = _locate_turnstile(sb)
+    if not coords:
+        return False
+    print(f"🎯 Turnstile 组件 ({coords.get('wx')},{coords.get('wy')} "
+          f"{coords.get('ww')}x{coords.get('wh')}) -> 点击 ({coords['cx']},{coords['cy']})")
+    if not use_gui and _cdp_click_turnstile(sb, coords):
         return True
-    coords = js(sb, TS_COORDS_JS)
-    if coords:
-        try:
-            if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
-                print(f"🖱️ 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
-                sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
-                return True
-        except Exception as e:
-            print(f"⚠️ 坐标点击失败: {e}")
+    if _gui_click_turnstile(sb, coords):
+        return True
     try:
         if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
-            print("🖱️ 兜底调用cdp点击 ...")
+            print("🖱️ 兜底调用 cdp 点击 ...")
             sb.cdp.click_captcha()
             return True
         print("⚠️ 当前 SeleniumBase 版本无 sb.cdp.click_captcha")
@@ -349,8 +376,9 @@ def click_turnstile(sb) -> bool:
         print(f"⚠️ click_captcha 出错: {e}")
     return False
 
-def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
+def solve_turnstile(sb, timeout=100, tag="Turnstile", first_wait=8) -> bool:
     if turnstile_token(sb):
+        print(f"✅ {tag}已通过(已获取 token)")
         return True
 
     deadline = time.time() + timeout
@@ -362,17 +390,41 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
             return True
         if time.time() >= next_click:
             clicks += 1
-            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
-            click_turnstile(sb)
-            next_click = time.time() + 10 + random.uniform(0, 3)
-        time.sleep(2)
+            use_gui = (clicks % 2 == 0)
+            mode = "GUI兜底" if use_gui else "CDP"
+            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 ({mode})...")
+            click_turnstile(sb, use_gui=use_gui)
+            next_click = time.time() + 12 + random.uniform(0, 2)
+        time.sleep(1.5)
     ok = bool(turnstile_token(sb))
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
     return ok
 
 def handle_turnstile(sb) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
-    return solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8)
+    return solve_turnstile(sb, timeout=100, tag="Turnstile", first_wait=8)
+
+# 等待弹窗中的续期按钮解除 disabled (Turnstile 通过后前端回调解锁)
+RENEW_BTN_READY_JS = """
+var btns = document.querySelectorAll('button.btn-primary');
+for (var i = 0; i < btns.length; i++) {
+    var b = btns[i];
+    if (b.disabled) continue;
+    var txt = (b.textContent || '');
+    if (txt.indexOf('Renew') < 0) continue;
+    var r = b.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return true;
+}
+return false;
+"""
+
+def wait_enabled_renew_button(sb, timeout=20) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if js(sb, RENEW_BTN_READY_JS, False):
+            return True
+        time.sleep(1)
+    return False
 
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
@@ -722,7 +774,7 @@ def main():
                 error_msg = "SESSION_TOKEN 和 Discord OAuth 均失败"
             dump_debug(sb, "login_failed")
             send_telegram_message(format_notification("❌ 登录失败", error=error_msg))
-            return
+            return 1
 
         if _LOGIN_METHOD == "Discord Token":
             print("ℹ️ 本次使用 Discord OAuth 登录，新的 SESSION_TOKEN 将自动更新到 Secrets")
@@ -777,7 +829,7 @@ def main():
                 print(f"❌ 点击外部按钮失败: {e}")
                 dump_debug(sb, "renew_outer_click_failed")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
-                return
+                return 1
 
             # 处理弹窗中的 Turnstile (上游新逻辑: token 轮询 + 坐标点击 + cdp 兜底)
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
@@ -798,14 +850,16 @@ def main():
                 print("❌ Turnstile 验证最终未通过，脚本退出")
                 dump_debug(sb, "renew_turnstile_failed")
                 send_telegram_message(format_notification("❌ 续期失败", error="Turnstile 验证未通过"))
-                return
+                return 1
 
-            # 点击续期按钮 (上游新选择器优先, 文本选择器兜底)
+            # 点击续期按钮 (等待 Turnstile 回调解锁按钮, 上游新选择器优先, 文本选择器兜底)
             print("⏳ 等待续期按钮可用并点击...")
-            time.sleep(5)
+            if not wait_enabled_renew_button(sb, timeout=20):
+                print("⚠️ 等待续期按钮解除禁用超时, 仍尝试点击...")
 
             modal_button_clicked = False
-            for selector in ['div[role="dialog"] button.btn-primary',
+            for selector in ['div[role="dialog"] button.btn-primary:not([disabled])',
+                             'button.btn-primary:not([disabled])',
                              'button:contains("Renew for 4 days")']:
                 try:
                     sb.click(selector, timeout=8)
@@ -814,6 +868,12 @@ def main():
                     break
                 except Exception as e:
                     print(f"续期按钮点击失败 ({selector}): {e}")
+
+            if not modal_button_clicked:
+                print("❌ 未能点击续期按钮，脚本退出")
+                dump_debug(sb, "renew_button_click_failed")
+                send_telegram_message(format_notification("❌ 续期失败", error="未能点击续期按钮"))
+                return 1
 
             print("⏳ 等待新的过期时间...")
             sb.sleep(6)
@@ -875,6 +935,7 @@ def main():
                         expiry_date=current_expiry or "（未获取到）"
                     )
                 )
+                return 1
 
         else:
             if countdown_text:
@@ -900,6 +961,7 @@ def main():
                         expiry_date=current_expiry or "（未获取到）"
                     )
                 )
+                return 1
 
         # 更新SESSION_TOKEN
         print("🔄 检查 SESSION_TOKEN 是否需要更新")
@@ -920,6 +982,7 @@ def main():
             print("✅ SESSION_TOKEN 无需更新")
 
         print("🏁 脚本执行完毕")
+        return 0
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
