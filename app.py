@@ -866,6 +866,31 @@ def solve_turnstile_debug(sb, timeout=120, tag="Turnstile", first_wait=6) -> boo
     _turnstile_diag(sb, "debug_click1_failed", coords["cx"], coords["cy"])
     print(f"   [cdp-console] {_CDP_CONSOLE[-10:]}")
 
+    # Attempt 1b: 600010 失败后 widget 自动恢复为复选框, 不 reset, 直接再次点击触发重试
+    print("🧪 [Attempt 1b] 失败恢复后再次点击当前 widget (不 reset)")
+    _ts_state(sb, "retry_before")
+    _root_screenshot("debug_root_retry_before.png")
+    try:
+        import pyautogui
+        from seleniumbase.core.browser_launcher import get_configured_pyautogui
+        pyautogui = get_configured_pyautogui(pyautogui)
+        pyautogui.FAILSAFE = False
+        pyautogui.moveTo(ax, ay, 0.3, pyautogui.easeOutQuad)
+        time.sleep(0.2)
+        pyautogui.click(x=ax, y=ay)
+        print("   [pyautogui] retry click sent")
+        _root_screenshot("debug_root_retry_after_click.png")
+    except Exception as e:
+        print(f"   ⚠️ PyAutoGUI 重试点击异常: {type(e).__name__}: {e}")
+    for i in range(6):
+        if _wait_token(sb, 5):
+            print(f"✅ {tag}已通过(已获取 token) [Attempt 1b 恢复后重点]")
+            _ts_state(sb, "attempt1b_ok")
+            return True
+        _ts_state(sb, f"retry_wait{(i + 1) * 5}s")
+        _root_screenshot(f"debug_root_retry_t{(i + 1) * 5}s.png")
+    _turnstile_diag(sb, "debug_retry_failed", coords["cx"], coords["cy"])
+
     # Attempt 2: pure CDP mouse events (no WebDriver connection)
     res = reset_turnstile(sb)
     print(f"🔄 reset: {res}")
@@ -1211,8 +1236,7 @@ def main():
     PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
     HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
 
-    sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US",
-                 "swiftshader": True, "chromium_arg": "--enable-unsafe-swiftshader"}
+    sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
 
     if IS_PROXY:
         print(f"🔗 挂载代理: {PROXY_SERVER}")
