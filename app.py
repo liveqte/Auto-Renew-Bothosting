@@ -1226,6 +1226,104 @@ def read_billings_state(sb):
     return page, expiry, cooldown, opens_at
 
 
+PROBE_COORDS_JS = """
+function _mk(el) {
+    if (!el) return null;
+    var b = el.getBoundingClientRect();
+    if (!b || b.width < 120 || b.width > 600 || b.height < 25 || b.height > 120) return null;
+    return {cx: Math.round(b.x + 20), cy: Math.round(b.y + b.height / 2),
+            wx: Math.round(b.x), wy: Math.round(b.y),
+            ww: Math.round(b.width), wh: Math.round(b.height)};
+}
+var inp = document.querySelector('input[name="cf-turnstile-response"]');
+if (inp) {
+    var c0 = _mk(inp.previousElementSibling);
+    if (c0) return c0;
+}
+var sels = ['#turnstile-container > *', 'iframe[src*="challenges.cloudflare.com"]', '.cf-turnstile'];
+for (var si = 0; si < sels.length; si++) {
+    var els = document.querySelectorAll(sels[si]);
+    for (var i = 0; i < els.length; i++) {
+        var c1 = _mk(els[i]);
+        if (c1) return c1;
+    }
+}
+var demo = document.querySelector('div[style*="width:300px"]');
+if (demo) return _mk(demo);
+return null;
+"""
+
+def _probe_page_text(sb):
+    try:
+        return str(js(sb, "return document.body ? (document.body.innerText || '') : '';", "") or "")
+    except Exception as e:
+        return f"<text error: {e}>"
+
+def _probe_dump(sb, tag, max_print=1800):
+    try:
+        os.makedirs(DEBUG_DIR, exist_ok=True)
+        txt = _probe_page_text(sb)
+        with open(os.path.join(DEBUG_DIR, f"probe_{tag}.txt"), "w", encoding="utf-8") as f:
+            f.write(txt)
+        sb.save_screenshot(os.path.join(DEBUG_DIR, f"probe_{tag}.png"))
+        print(f"   [probe:{tag}] text_len={len(txt)}")
+        print("   ----- probe text begin -----")
+        print(txt[:max_print])
+        print("   ----- probe text end -----")
+    except Exception as e:
+        print(f"   [probe:{tag}] dump 失败: {e}")
+
+def _probe_find_coords(sb, timeout=15):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        c = js(sb, PROBE_COORDS_JS, None)
+        if c:
+            return c
+        time.sleep(0.5)
+    return None
+
+def debug_probe_official(sb):
+    print("🧪 [TS_PROBE] 官方 Turnstile 诊断页/演示页环境对照测试")
+    _fp_diag(sb)
+    targets = [
+        ("troubleshooter", "https://browser-compat.turnstile.workers.dev/", 6, 35),
+        ("demo_managed", "https://turnstile-demo.pages.dev/", 4, 30),
+    ]
+    for name, url, first_wait, total_wait in targets:
+        print(f"🌐 [TS_PROBE] 打开 {name}: {url}")
+        try:
+            sb.open(url)
+            wait_document_ready(sb)
+            time.sleep(first_wait)
+            _probe_dump(sb, f"{name}_initial", 1000)
+            coords = _probe_find_coords(sb, 15)
+            print(f"   [probe:{name}] coords={coords}")
+            if coords:
+                ax, ay, rect, inner_h = _turnstile_screen_xy(sb, coords)
+                print(f"   [probe:{name}] click=({ax},{ay}) rect={rect} innerH={inner_h}")
+                _root_screenshot(f"probe_root_{name}_before.png")
+                import pyautogui
+                from seleniumbase.core.browser_launcher import get_configured_pyautogui
+                pyautogui = get_configured_pyautogui(pyautogui)
+                pyautogui.FAILSAFE = False
+                pyautogui.moveTo(ax, ay, 0.3, pyautogui.easeOutQuad)
+                time.sleep(0.2)
+                pyautogui.click(x=ax, y=ay)
+                print("   [probe] click sent")
+            steps = max(1, total_wait // 5)
+            for i in range(steps):
+                time.sleep(5)
+                tok = turnstile_token(sb)
+                txt = _probe_page_text(sb)
+                flat = " | ".join([ln.strip() for ln in txt.splitlines() if ln.strip()])
+                print(f"   [probe:{name}] t{(i+1)*5}s tokenLen={len(tok)} text={flat[:320]!r}")
+                _root_screenshot(f"probe_root_{name}_t{(i+1)*5}s.png")
+            _probe_dump(sb, f"{name}_final", 3500)
+        except Exception as e:
+            print(f"⚠️ [TS_PROBE] {name} 异常: {type(e).__name__}: {e}")
+    return 0
+
+
 # 主流程
 def main():
     print("#" * 25)
@@ -1252,6 +1350,9 @@ def main():
             print(f"📍 当前出口IP: {ip}")
         except Exception as e:
             print(f"⚠️ 获取出口 IP 失败: {e}")
+
+        if os.environ.get("TS_PROBE", "") == "1":
+            return debug_probe_official(sb)
 
         login_ok = False
 

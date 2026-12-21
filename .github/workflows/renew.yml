@@ -72,7 +72,7 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TS_DEBUG: "1"
         run: |
-          xvfb-run --auto-servernum python3 app.py
+          TS_PROBE=1 xvfb-run --auto-servernum python3 app.py
 
       - name: 📦 上传调试现场 (如生成)
         if: always()
