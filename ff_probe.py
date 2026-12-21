@@ -11,11 +11,17 @@ URL = "https://browser-compat.turnstile.workers.dev/"
 def run_one(p, label, proxy):
     print(f"===== playwright firefox run: {label} proxy={proxy or 'none'} =====")
     os.makedirs("debug", exist_ok=True)
-    launch_kwargs = {"headless": False}
+    launch_kwargs = {
+        "headless": False,
+        "firefox_user_prefs": {"dom.webdriver.enabled": False},
+    }
     if proxy:
         launch_kwargs["proxy"] = {"server": proxy}
     browser = p.firefox.launch(**launch_kwargs)
     ctx = browser.new_context(viewport=None, locale="en-US")
+    ctx.add_init_script(
+        "try { Object.defineProperty(Navigator.prototype, 'webdriver', {get: () => false}); } catch (e) {}"
+    )
     page = ctx.new_page()
     console = []
     page.on("console", lambda m: console.append(f"{m.type}: {m.text}"))
@@ -30,7 +36,7 @@ def run_one(p, label, proxy):
         "sx:screenX,sy:screenY,dpr:devicePixelRatio})"
     ))
     flat = " | ".join(ln.strip() for ln in page.inner_text("body").splitlines() if ln.strip())
-    print("text0:", flat[:500])
+    print("text0:", flat[:1200])
 
     box = None
     for sel in [
