@@ -181,6 +181,20 @@ def js(sb, script, default=None, errors=None):
                 errors.append(f"cdp.evaluate: {type(e2).__name__}: {e2}")
             return default
 
+
+def wait_document_ready(sb, timeout=15) -> bool:
+    """用 CDP/JS 轮询 readyState, 避免 sb.wait_for_ready_state_complete() 在 CDP 模式下重连 WebDriver"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            state = js(sb, "return document.readyState || '';", "")
+            if state == "complete":
+                return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
 # Turnstile 定位失败时的现场诊断快照
 def diag_turnstile_dom(sb, errors=None):
     snap = js(sb, """
@@ -479,7 +493,7 @@ def _turnstile_diag(sb, label, cx=None, cy=None):
                 var e = document.elementFromPoint(%d, %d);
                 var ae = document.activeElement;
                 var inp = document.querySelector('input[name="cf-turnstile-response"]');
-                var btn = document.querySelector('button.btn-primary');
+                var btn = document.querySelector('#renew-dialog button.btn-primary, div[role="dialog"] button.btn-primary');
                 return JSON.stringify({
                     at: e ? (e.tagName + '#' + (e.id || '') + '.' + String(e.className || '').slice(0, 60)) : null,
                     atHtml: e ? e.outerHTML.slice(0, 160) : null,
@@ -571,8 +585,300 @@ def solve_turnstile(sb, timeout=100, tag="Turnstile", first_wait=8) -> bool:
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
     return ok
 
+# ---------- Turnstile 调试辅助 (TS_DEBUG=1 时启用, 成功后清理) ----------
+_CDP_CONSOLE = []
+
+def _install_cdp_console(sb):
+    try:
+        import mycdp
+        def _fmt_arg(a):
+            v = getattr(a, "value", None)
+            if v is None:
+                v = getattr(a, "description", None) or getattr(a, "unserializable_value", None)
+            return str(v)
+        def _on_console(event, *args):
+            try:
+                text = " ".join(_fmt_arg(a) for a in (getattr(event, "args", []) or []))
+                _CDP_CONSOLE.append(f"console[{getattr(event, 'type_', '?')}]: {text[:300]}")
+                if len(_CDP_CONSOLE) > 60:
+                    del _CDP_CONSOLE[:-60]
+            except Exception:
+                pass
+        def _on_exc(event, *args):
+            try:
+                _CDP_CONSOLE.append(f"exception: {str(getattr(event, 'exception_details', event))[:300]}")
+            except Exception:
+                pass
+        sb.cdp.add_handler(mycdp.runtime.ConsoleAPICalled, _on_console)
+        sb.cdp.add_handler(mycdp.runtime.ExceptionThrown, _on_exc)
+        print("   [cdp-console] 已注册控制台监听")
+    except Exception as e:
+        print(f"   [cdp-console] 注册失败: {e}")
+
+def _ts_state(sb, label):
+    try:
+        state = js(sb, """
+            var inp = document.querySelector('input[name="cf-turnstile-response"]');
+            var ifr = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
+            var dlg = document.querySelector('#renew-dialog, div[role="dialog"]');
+            var btn = document.querySelector('#renew-dialog button.btn-primary, div[role="dialog"] button.btn-primary');
+            return JSON.stringify({
+                tokenLen: inp ? (inp.value || '').length : -1,
+                hasIframe: !!ifr,
+                hasDialog: !!dlg,
+                hasDialogBtn: !!btn,
+                btnDisabled: btn ? !!btn.disabled : null,
+                hasFocus: document.hasFocus(),
+                visibility: document.visibilityState,
+                readyState: document.readyState,
+                active: (document.activeElement ? document.activeElement.tagName : null)
+            });
+        """, "{}")
+    except Exception as e:
+        state = f"err:{e}"
+    print(f"   [state:{label}] connected={_driver_connected(sb.driver)} "
+          f"cdp={getattr(sb.driver, '_is_using_cdp', None)} {state}")
+
+def _x11_diag(tag):
+    if os.name == "nt":
+        return
+    print(f"   [x11-diag:{tag}] DISPLAY={os.environ.get('DISPLAY')}")
+    for cmd in (["xdotool", "getmouselocation", "--shell"],
+                ["xdotool", "getwindowfocus", "getwindowname"],
+                ["xdotool", "getactivewindow", "getwindowname"]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=5)
+            print(f"   [x11] {' '.join(cmd[:2])} rc={r.returncode} "
+                  f"out={(r.stdout or '').strip()[:200]!r} err={(r.stderr or '').strip()[:120]!r}")
+        except Exception as e:
+            print(f"   [x11] {' '.join(cmd[:2])} 异常: {e}")
+    try:
+        r = subprocess.run(["xwininfo", "-root", "-tree"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=5)
+        lines = (r.stdout or "").splitlines()
+        print(f"   [x11] xwininfo -root -tree rc={r.returncode} lines={len(lines)}")
+        for ln in lines[:25]:
+            print("      " + ln[:200])
+    except Exception as e:
+        print(f"   [x11] xwininfo 异常: {e}")
+    try:
+        import pyautogui
+        print(f"   [x11] pyautogui.size={pyautogui.size()} pos={pyautogui.position()}")
+    except Exception as e:
+        print(f"   [x11] pyautogui 信息失败: {e}")
+
+def _root_screenshot(name):
+    if os.name == "nt":
+        return
+    os.makedirs(DEBUG_DIR, exist_ok=True)
+    path = os.path.join(DEBUG_DIR, name)
+    for args in (["scrot", "-p", "-o", path], ["scrot", "-o", path]):
+        try:
+            r = subprocess.run(args, capture_output=True, timeout=8)
+            if r.returncode == 0 and os.path.exists(path):
+                print(f"   [root-shot] {path}")
+                return
+        except Exception:
+            pass
+    print(f"   [root-shot] 失败: {path}")
+
+def _x11_focus_chrome():
+    if os.name == "nt":
+        return None
+    wids = []
+    for cls in ("chrome", "chromium", "google-chrome", "Google-chrome"):
+        try:
+            r = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", cls],
+                               capture_output=True, text=True, timeout=5)
+            wids += [w.strip() for w in (r.stdout or "").splitlines() if w.strip()]
+        except Exception:
+            pass
+    wids = list(dict.fromkeys(wids))
+    print(f"   [x11-focus] chrome wids={wids}")
+    target = None
+    for wid in wids:
+        try:
+            r = subprocess.run(["xdotool", "getwindowgeometry", "--shell", wid],
+                               capture_output=True, text=True, timeout=3)
+            geom = (r.stdout or "").strip().replace("\n", " ")
+            rn = subprocess.run(["xdotool", "getwindowname", wid],
+                                capture_output=True, text=True, timeout=3)
+            name = (rn.stdout or "").strip()
+            print(f"   [x11-focus] wid={wid} name={name!r} {geom}")
+            if target is None or "BOT-HOSTING" in name.upper() or "BILLING" in name.upper():
+                target = wid
+        except Exception as e:
+            print(f"   [x11-focus] wid={wid} 查询失败: {e}")
+    if target:
+        for cmd in (["xdotool", "windowraise", target],
+                    ["xdotool", "windowfocus", "--sync", target],
+                    ["xdotool", "windowactivate", "--sync", target]):
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+                print(f"   [x11-focus] {' '.join(cmd[:2])} rc={r.returncode} "
+                      f"{((r.stderr or '') or (r.stdout or '')).strip()[:140]!r}")
+            except Exception as e:
+                print(f"   [x11-focus] {' '.join(cmd[:2])} 异常: {e}")
+        time.sleep(0.3)
+    return target
+
+def _xdotool_click_ex(x, y, hold=0.08):
+    _x11_focus_chrome()
+    subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3,
+                   capture_output=True)
+    time.sleep(0.12)
+    subprocess.run(["xdotool", "mousedown", "1"], timeout=2, capture_output=True)
+    time.sleep(hold)
+    subprocess.run(["xdotool", "mouseup", "1"], timeout=2, capture_output=True)
+
+def _cdp_click_viewport(sb, x, y, hold=0.08):
+    import asyncio
+    import mycdp.input_ as cdp_input
+    cdp = sb.cdp
+    page = cdp.page
+    loop = cdp.loop
+    async def _go():
+        MX = cdp_input.MouseButton
+        await page.send(cdp_input.dispatch_mouse_event(
+            "mouseMoved", x=float(x), y=float(y), button=MX.NONE, buttons=0))
+        await asyncio.sleep(0.08)
+        await page.send(cdp_input.dispatch_mouse_event(
+            "mousePressed", x=float(x), y=float(y), button=MX.LEFT, buttons=1, click_count=1))
+        await asyncio.sleep(hold)
+        await page.send(cdp_input.dispatch_mouse_event(
+            "mouseReleased", x=float(x), y=float(y), button=MX.LEFT, buttons=0, click_count=1))
+    loop.run_until_complete(_go())
+
+def _wait_token(sb, seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        tok = turnstile_token(sb)
+        if tok:
+            print(f"   [token] len={len(tok)}")
+            return True
+        time.sleep(0.5)
+    return False
+
+def _grab_browser_logs(sb):
+    driver = sb.driver
+    was_disc = not _driver_connected(driver)
+    try:
+        if was_disc and hasattr(driver, "connect"):
+            print("🔌 临时连接 chromedriver 读取 browser log...")
+            driver.connect()
+            time.sleep(0.8)
+        logs = driver.get_log("browser")
+        print(f"   [browser-log] 共 {len(logs or [])} 条, 最近:")
+        for entry in (logs or [])[-20:]:
+            print(f"      {entry.get('level')}: {str(entry.get('message'))[:260]}")
+    except Exception as e:
+        print(f"   [browser-log] 读取失败: {e}")
+    finally:
+        if was_disc and _driver_connected(driver):
+            try:
+                driver.disconnect()
+                print("🔌 已再次断开 chromedriver")
+            except Exception as e:
+                print(f"   [browser-log] 断开失败: {e}")
+
+def solve_turnstile_debug(sb, timeout=120, tag="Turnstile", first_wait=6) -> bool:
+    if turnstile_token(sb):
+        print(f"✅ {tag}已通过(已获取 token)")
+        return True
+    print("ℹ️ [TS_DEBUG] 启用 Turnstile 多策略诊断")
+    _install_cdp_console(sb)
+    _ts_state(sb, "init")
+    time.sleep(first_wait)
+    coords = _locate_turnstile(sb)
+    if not coords:
+        print("❌ 未能定位 Turnstile 组件")
+        return False
+    try:
+        ax, ay, rect, inner_h = _turnstile_screen_xy(sb, coords)
+    except Exception as e:
+        print(f"❌ 计算屏幕坐标失败: {e}")
+        return False
+    print(f"🎯 Turnstile 组件 ({coords.get('wx')},{coords.get('wy')} "
+          f"{coords.get('ww')}x{coords.get('wh')}) 视口({coords['cx']},{coords['cy']})")
+    print(f"🖥️ 窗口位置={rect}, innerHeight={inner_h} -> 屏幕点击 ({ax},{ay})")
+    _x11_diag("before")
+    _root_screenshot("debug_root_before.png")
+
+    # Attempt 1: PyAutoGUI move + root screenshot + click
+    print("🧪 [Attempt 1] PyAutoGUI move + click (WebDriver 保持断开)")
+    try:
+        import pyautogui
+        from seleniumbase.core.browser_launcher import get_configured_pyautogui
+        pyautogui = get_configured_pyautogui(pyautogui)
+        pyautogui.FAILSAFE = False
+        print(f"   [pyautogui] size={pyautogui.size()} pos_before={pyautogui.position()}")
+        pyautogui.moveTo(ax, ay, 0.32, pyautogui.easeOutQuad)
+        time.sleep(0.15)
+        print(f"   [pyautogui] pos_after_move={pyautogui.position()}")
+        _x11_diag("after_move")
+        _root_screenshot("debug_root_after_move.png")
+        time.sleep(0.3)
+        pyautogui.click(x=ax, y=ay)
+        print("   [pyautogui] click sent")
+        _root_screenshot("debug_root_after_click.png")
+    except Exception as e:
+        print(f"   ⚠️ PyAutoGUI 尝试异常: {type(e).__name__}: {e}")
+    if _wait_token(sb, 8):
+        print(f"✅ {tag}已通过(已获取 token) [Attempt 1 PyAutoGUI]")
+        _ts_state(sb, "attempt1_ok")
+        return True
+    _ts_state(sb, "attempt1_failed")
+    _turnstile_diag(sb, "debug_click1_failed", coords["cx"], coords["cy"])
+    print(f"   [cdp-console] {_CDP_CONSOLE[-10:]}")
+
+    # Attempt 2: pure CDP mouse events (no WebDriver connection)
+    res = reset_turnstile(sb)
+    print(f"🔄 reset: {res}")
+    time.sleep(2.5)
+    print("🧪 [Attempt 2] 纯 CDP 鼠标事件 (viewport 坐标)")
+    try:
+        _cdp_click_viewport(sb, coords["cx"], coords["cy"])
+        print("   [cdp-input] click sent")
+    except Exception as e:
+        print(f"   ⚠️ CDP 点击异常: {type(e).__name__}: {e}")
+    if _wait_token(sb, 8):
+        print(f"✅ {tag}已通过(已获取 token) [Attempt 2 CDP]")
+        _ts_state(sb, "attempt2_ok")
+        return True
+    _ts_state(sb, "attempt2_failed")
+    _turnstile_diag(sb, "debug_click2_failed", coords["cx"], coords["cy"])
+    print(f"   [cdp-console] {_CDP_CONSOLE[-10:]}")
+
+    # Attempt 3: xdotool with explicit X11 focus/raise
+    res = reset_turnstile(sb)
+    print(f"🔄 reset: {res}")
+    time.sleep(2.5)
+    print("🧪 [Attempt 3] xdotool 显式聚焦 + 鼠标点击")
+    try:
+        _x11_focus_chrome()
+        _x11_diag("after_focus")
+        _root_screenshot("debug_root_after_focus.png")
+        _xdotool_click_ex(ax, ay)
+        print("   [xdotool] click sent")
+    except Exception as e:
+        print(f"   ⚠️ xdotool 点击异常: {type(e).__name__}: {e}")
+    if _wait_token(sb, 8):
+        print(f"✅ {tag}已通过(已获取 token) [Attempt 3 xdotool]")
+        _ts_state(sb, "attempt3_ok")
+        return True
+    _ts_state(sb, "attempt3_failed")
+    _turnstile_diag(sb, "debug_click3_failed", coords["cx"], coords["cy"])
+    print(f"   [cdp-console] {_CDP_CONSOLE[-10:]}")
+
+    _grab_browser_logs(sb)
+    _root_screenshot("debug_root_final.png")
+    return bool(turnstile_token(sb))
+
 def handle_turnstile(sb) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
+    if os.environ.get("TS_DEBUG", "") == "1":
+        return solve_turnstile_debug(sb, timeout=100, tag="Turnstile", first_wait=6)
     return solve_turnstile(sb, timeout=100, tag="Turnstile", first_wait=8)
 
 # 等待弹窗中的续期按钮解除 disabled (Turnstile 通过后前端回调解锁)
@@ -904,11 +1210,14 @@ def main():
 
             print(f"🌐 访问 {BASE_URL}/dash/billings ...")
             sb.open(f"{BASE_URL}/dash/billings")
-            sb.wait_for_ready_state_complete()
+            wait_document_ready(sb)
             sb.sleep(3)
             current_url = sb.get_current_url()
             current_title = sb.get_title()
             print(f"📝 当前URL: {current_url}, Title: {current_title}")
+            if os.environ.get("TS_DEBUG", "") == "1":
+                print(f"   [dbg] billings loaded: connected={_driver_connected(sb.driver)} "
+                      f"cdp={getattr(sb.driver, '_is_using_cdp', None)}")
 
             # 站点路由已从 /a/billings 迁移到 /dash/billings, 断言用通用 billings 路径
             if "billings" in current_url.lower() and "/login" not in current_url and "error=" not in current_url:
@@ -924,7 +1233,7 @@ def main():
             if do_discord_login(sb):
                 print(f"🌐 访问 {BASE_URL}/dash/billings ...")
                 sb.open(f"{BASE_URL}/dash/billings")
-                sb.wait_for_ready_state_complete()
+                wait_document_ready(sb)
                 sb.sleep(3)
                 current_url = sb.get_current_url()
                 current_title = sb.get_title()
@@ -995,7 +1304,17 @@ def main():
             print("🔄 点击外部续期按钮，等待验证窗口...")
             try:
                 sb.sleep(2)
+                driver = sb.driver
+                if _driver_connected(driver) and hasattr(driver, "disconnect"):
+                    driver.disconnect()
+                    print("🔌 外部按钮点击前断开 chromedriver")
+                if os.environ.get("TS_DEBUG", "") == "1":
+                    print(f"   [dbg] before outer click: connected={_driver_connected(driver)} "
+                          f"cdp={getattr(driver, '_is_using_cdp', None)}")
                 sb.click(outer_renew_selector)
+                if os.environ.get("TS_DEBUG", "") == "1":
+                    print(f"   [dbg] after outer click: connected={_driver_connected(driver)} "
+                          f"cdp={getattr(driver, '_is_using_cdp', None)}")
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 dump_debug(sb, "renew_outer_click_failed")
@@ -1082,7 +1401,7 @@ def main():
                 print("🔄 首次读取未见变化, 刷新页面重新确认...")
                 try:
                     sb.refresh()
-                    sb.wait_for_ready_state_complete()
+                    wait_document_ready(sb)
                     sb.sleep(4)
                     new_page, new_expiry2, new_cooldown, _ = read_billings_state(sb)
                     if new_expiry2:

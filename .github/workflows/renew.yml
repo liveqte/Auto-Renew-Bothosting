@@ -70,6 +70,7 @@ jobs:
           SESSION_TOKEN: ${{ secrets.SESSION_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TS_DEBUG: "1"
         run: |
           xvfb-run --auto-servernum python3 app.py
 
