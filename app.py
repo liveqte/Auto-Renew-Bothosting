@@ -152,8 +152,22 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
     return "\n".join(lines)
 
 # ---------- 基础工具 (同步自上游 eooce 版) ----------
+def _driver_connected(driver) -> bool:
+    """判断 chromedriver(WebDriver) 当前是否处于连接状态 (CDP 模式下通常为 False)"""
+    if hasattr(driver, "_is_connected"):
+        return bool(getattr(driver, "_is_connected"))
+    try:
+        return bool(driver.is_connected())
+    except Exception:
+        return False
+
 def js(sb, script, default=None, errors=None):
     try:
+        driver = sb.driver
+        if getattr(driver, "_is_using_cdp", False) and not _driver_connected(driver):
+            # CDP 模式下直接走 cdp.evaluate, 避免每次先触发 WebDriver execute_script 报错
+            result = sb.cdp.evaluate("(function(){ " + script + " })()")
+            return default if result is None else result
         result = sb.execute_script(script)
         return default if result is None else result
     except Exception as e:
@@ -244,10 +258,10 @@ function boxFromTokenInput() {
 var hit = boxFromTokenInput() || findWidget(document);
 if (!hit) return null;
 var hr = hit.getBoundingClientRect();
-// Turnstile 复选框中心约在组件左上角 (20, height/2)
+// Turnstile 复选框中心约在组件左上角 (20, 32)
 return {
     cx: Math.round(hr.x + 20),
-    cy: Math.round(hr.y + hr.height / 2),
+    cy: Math.round(hr.y + 32),
     wx: Math.round(hr.x), wy: Math.round(hr.y),
     ww: Math.round(hr.width), wh: Math.round(hr.height)
 };
@@ -295,15 +309,17 @@ def _windows_mouse_click(x: int, y: int):
 def _xdotool_click(x: int, y: int):
     if os.name == "nt":
         _windows_mouse_click(x, y)
-        return
+        return True
 
     _activate_window()
     try:
         subprocess.run(["xdotool", "mousemove", "--sync", str(x), str(y)], timeout=3, stderr=subprocess.DEVNULL)
-        time.sleep(0.15)
+        time.sleep(0.12)
         subprocess.run(["xdotool", "click", "1"], timeout=2, stderr=subprocess.DEVNULL)
+        return True
     except Exception:
-        os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+        ret = os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
+        return ret == 0
 
 def turnstile_token(sb) -> str:
     token = js(sb, TURNSTILE_TOKEN_JS, "")
@@ -321,96 +337,140 @@ def _locate_turnstile(sb, locate_timeout=10):
     diag_turnstile_dom(sb, errors)
     return None
 
-def _cdp_click_turnstile(sb, coords) -> bool:
-    """用 CDP 在浏览器视口内派发可信鼠标点击, 不受窗口遮挡/焦点影响"""
+def _pyautogui_click_x_y(x: int, y: int):
+    """用 PyAutoGUI 原生鼠标移动+点击 (必须在 chromedriver 断开后进行)"""
+    import pyautogui
     try:
-        tx, ty = float(coords["cx"]), float(coords["cy"])
-        # 模拟真实鼠标移动轨迹后再按下/松开, 避免瞬移点击被 Turnstile 判定为脚本
-        sx, sy = tx - 48.0, ty - 26.0
-        steps = 6
-        for i in range(1, steps + 1):
-            mx = sx + (tx - sx) * i / steps
-            my = sy + (ty - sy) * i / steps
-            sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
-                "type": "mouseMoved", "x": mx, "y": my,
-                "button": "none", "buttons": 0, "pointerType": "mouse",
-            })
-            time.sleep(0.04)
-        time.sleep(0.3)
-        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mousePressed", "x": tx, "y": ty,
-            "button": "left", "buttons": 1, "clickCount": 1,
-            "pointerType": "mouse",
-        })
-        time.sleep(0.12)
-        sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": "mouseReleased", "x": tx, "y": ty,
-            "button": "left", "buttons": 0, "clickCount": 1,
-            "pointerType": "mouse",
-        })
-        return True
-    except Exception as e:
-        print(f"⚠️ CDP 点击 Turnstile 失败: {e}")
-        return False
+        from seleniumbase.core.browser_launcher import get_configured_pyautogui
+        pyautogui = get_configured_pyautogui(pyautogui)
+    except Exception:
+        pass
+    screen_w, screen_h = pyautogui.size()
+    if x < 0 or y < 0 or x >= screen_w or y >= screen_h:
+        raise RuntimeError(f"点击坐标超出屏幕: ({x},{y}) 屏幕 {screen_w}x{screen_h}")
+    # CI/Xvfb 下鼠标初始可能停在屏幕角落, 会触发 fail-safe 导致点击失败; 坐标已校验在屏幕内, 安全关闭
+    pyautogui.FAILSAFE = False
+    pyautogui.moveTo(x, y, 0.32, pyautogui.easeOutQuad)
+    time.sleep(0.056)
+    pyautogui.click(x=x, y=y)
 
-def _gui_click_turnstile(sb, coords) -> bool:
+
+def _native_click_x_y(x: int, y: int):
+    """优先 PyAutoGUI, 失败时退回 xdotool (两者均为系统级原生输入)"""
     try:
-        wi = js(sb, "return '' + (window.screenX || 0) + '|' + (window.screenY || 0) + '|' +"
-                    " window.outerHeight + '|' + window.innerHeight;", "")
-        parts = str(wi).split("|")
-        sx, sy = int(parts[0] or 0), int(parts[1] or 0)
-        bar = int(parts[2] or 800) - int(parts[3] or 768)
-        ax = int(coords["cx"]) + sx
-        ay = int(coords["cy"]) + sy + bar
-        print(f"🖱️ GUI 兜底点击 Turnstile ({ax}, {ay})")
-        _xdotool_click(ax, ay)
-        time.sleep(3)
-        return True
+        _pyautogui_click_x_y(x, y)
+        return True, "PyAutoGUI"
     except Exception as e:
-        print(f"⚠️ 底层点击失败: {e}")
-        return False
+        print(f"⚠️ PyAutoGUI 点击失败: {e}")
+    try:
+        if _xdotool_click(x, y):
+            return True, "xdotool"
+    except Exception as e:
+        print(f"⚠️ xdotool 点击失败: {e}")
+    return False, ""
 
-def click_turnstile(sb, use_gui=False):
+
+def _turnstile_screen_xy(sb, coords):
+    """把页面视口坐标换算为系统屏幕坐标 (对齐 SeleniumBase UC 算法, 兼容 WebDriver 已连接/已断开 CDP 两种状态)"""
+    driver = sb.driver
+    inner_h = float(js(sb, "return window.innerHeight || 0;", 0) or 0)
+    rect = None
+    if _driver_connected(driver):
+        try:
+            r = driver.get_window_rect()
+            rect = {
+                "x": float(r.get("x", 0)), "y": float(r.get("y", 0)),
+                "width": float(r.get("width", 0)), "height": float(r.get("height", 0)),
+                "source": "webdriver",
+            }
+        except Exception as e:
+            print(f"⚠️ 读取 WebDriver 窗口位置失败, 改用 JS 几何: {e}")
+    if rect is None:
+        # CDP 模式/WebDriver 断开时不能调用 get_window_rect(), 用页面内几何计算
+        info = js(sb, """
+            return (window.screenX || window.screenLeft || 0) + '|' +
+                   (window.screenY || window.screenTop || 0) + '|' +
+                   (window.outerWidth || window.innerWidth || 0) + '|' +
+                   (window.outerHeight || window.innerHeight || 0);
+        """, "")
+        parts = str(info).split("|")
+        if len(parts) < 4:
+            raise RuntimeError(f"无法通过 JS 获取窗口几何信息: {info!r}")
+        wx, wy, ww, wh = [float(p or 0) for p in parts[:4]]
+        rect = {"x": wx, "y": wy, "width": ww, "height": wh, "source": "js"}
+    if inner_h <= 0:
+        inner_h = rect["height"]
+    sx = rect["x"] + float(coords["cx"])
+    sy = rect["y"] + rect["height"] - inner_h + float(coords["cy"])
+    # Windows 高 DPI 缩放时 WebDriver/CSS 坐标与物理屏幕坐标存在比例差
+    if os.name == "nt":
+        try:
+            import pyautogui
+            screen_w, _ = pyautogui.size()
+            css_screen_w = float(js(sb, "return window.screen.width || 0;", 0) or 0)
+            if screen_w > 0 and css_screen_w > 0:
+                scale = float(screen_w) / css_screen_w
+                if abs(scale - 1.0) > 0.01:
+                    sx *= scale
+                    sy *= scale
+                    rect = dict(rect, scale=round(scale, 3))
+        except Exception:
+            pass
+    return int(round(sx)), int(round(sy)), rect, inner_h
+
+
+def click_turnstile(sb, hold=6.0):
+    """断开 chromedriver 后用原生鼠标点击 Turnstile 复选框, 保持断开等待挑战完成"""
     coords = _locate_turnstile(sb)
     if not coords:
         return False
-    print(f"🎯 Turnstile 组件 ({coords.get('wx')},{coords.get('wy')} "
-          f"{coords.get('ww')}x{coords.get('wh')}) -> 点击 ({coords['cx']},{coords['cy']})")
     try:
-        js(sb, """
-            if (!window.__tsClickLog) {
-                window.__tsClickLog = [];
-                ['pointerdown','mousedown','mouseup','click','focusin','blur'].forEach(function(t){
-                    window.addEventListener(t, function(ev){
-                        if (window.__tsClickLog.length < 40) {
-                            var el = ev.target;
-                            window.__tsClickLog.push(t + '@' +
-                                Math.round(ev.clientX || 0) + ',' + Math.round(ev.clientY || 0) +
-                                ':' + (el ? (el.tagName + '.' + String(el.className || '').slice(0, 30)) : ''));
-                        }
-                    }, true);
-                });
-            }
-            return true;
-        """, True)
-    except Exception:
-        pass
-    clicked = False
-    if not use_gui and _cdp_click_turnstile(sb, coords):
-        clicked = True
-    elif _gui_click_turnstile(sb, coords):
-        clicked = True
-    if clicked:
-        return coords
-    try:
-        if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
-            print("🖱️ 兜底调用 cdp 点击 ...")
-            sb.cdp.click_captcha()
-            return coords
-        print("⚠️ 当前 SeleniumBase 版本无 sb.cdp.click_captcha")
+        ax, ay, rect, inner_h = _turnstile_screen_xy(sb, coords)
     except Exception as e:
-        print(f"⚠️ click_captcha 出错: {e}")
-    return False
+        print(f"⚠️ 计算 Turnstile 屏幕坐标失败: {e}")
+        return False
+    print(f"🎯 Turnstile 组件 ({coords.get('wx')},{coords.get('wy')} "
+          f"{coords.get('ww')}x{coords.get('wh')}) 视口({coords['cx']},{coords['cy']})")
+    print(f"🖥️ 窗口位置={rect}, innerHeight={inner_h} -> 屏幕点击 ({ax},{ay})")
+
+    driver = sb.driver
+    was_connected = _driver_connected(driver)
+    disconnected = False
+    clicked = False
+    backend = ""
+    try:
+        if was_connected and hasattr(driver, "disconnect"):
+            driver.disconnect()
+            disconnected = True
+            print("🔌 已断开 chromedriver 连接...")
+            time.sleep(0.25)
+        elif not was_connected:
+            print("ℹ️ chromedriver 当前未连接(CDP 模式), 直接原生鼠标点击")
+        if os.name != "nt":
+            # 尽量把浏览器窗口置前, 避免原生点击落到别的窗口
+            try:
+                cdp_obj = getattr(driver, "cdp", None)
+                if cdp_obj is not None and hasattr(cdp_obj, "bring_active_window_to_front"):
+                    cdp_obj.bring_active_window_to_front()
+                    time.sleep(0.15)
+            except Exception:
+                pass
+            _activate_window()
+        clicked, backend = _native_click_x_y(ax, ay)
+        if clicked:
+            print(f"🖱️ 原生鼠标点击({backend})完成, 保持断开 {hold:.1f}s 等待 Turnstile 挑战...")
+        else:
+            print("❌ 原生鼠标点击失败")
+    finally:
+        if disconnected:
+            try:
+                driver.reconnect(float(hold) if clicked else 1.0)
+                print("🔗 chromedriver 已重连")
+            except Exception as e:
+                print(f"⚠️ chromedriver 重连失败: {e}")
+        elif clicked and hold > 0:
+            time.sleep(float(hold))
+    return coords if clicked else False
 
 def _turnstile_diag(sb, label, cx=None, cy=None):
     try:
@@ -445,11 +505,36 @@ def _turnstile_diag(sb, label, cx=None, cy=None):
     except Exception:
         pass
     try:
-        logs = sb.driver.get_log("browser")
-        for entry in (logs or [])[-8:]:
-            print(f"   [browser-log:{label}] {entry.get('level')}: {str(entry.get('message'))[:240]}")
+        if _driver_connected(sb.driver):
+            logs = sb.driver.get_log("browser")
+            for entry in (logs or [])[-8:]:
+                print(f"   [browser-log:{label}] {entry.get('level')}: {str(entry.get('message'))[:240]}")
+        else:
+            print(f"   [browser-log:{label}] CDP 模式(WebDriver 未连接), 跳过日志读取")
     except Exception as e:
         print(f"   [browser-log:{label}] 不可用: {e}")
+
+TURNSTILE_RESET_JS = """
+try {
+    if (window.turnstile && typeof window.turnstile.reset === 'function') {
+        var inp = document.querySelector('input[name="cf-turnstile-response"]');
+        var m = inp && String(inp.id || '').match(/^cf-chl-widget-([^_]+)_response$/);
+        var wid = m ? m[1] : null;
+        if (wid) {
+            try { window.turnstile.reset(wid); return 'reset:' + wid; } catch (e) {}
+        }
+        window.turnstile.reset();
+        return 'reset:all';
+    }
+} catch (e) {
+    return 'err:' + e;
+}
+return 'no-turnstile-api';
+"""
+
+def reset_turnstile(sb) -> str:
+    res = js(sb, TURNSTILE_RESET_JS, "")
+    return res if isinstance(res, str) else str(res)
 
 def solve_turnstile(sb, timeout=100, tag="Turnstile", first_wait=8) -> bool:
     if turnstile_token(sb):
@@ -465,18 +550,23 @@ def solve_turnstile(sb, timeout=100, tag="Turnstile", first_wait=8) -> bool:
             return True
         if time.time() >= next_click:
             clicks += 1
-            use_gui = (clicks % 2 == 0)
-            mode = "GUI兜底" if use_gui else "CDP"
-            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框 ({mode})...")
-            coords = click_turnstile(sb, use_gui=use_gui)
-            if clicks == 1 and coords:
-                _turnstile_diag(sb, "click1_before", coords["cx"], coords["cy"])
-                time.sleep(1.2)
-                _turnstile_diag(sb, "click1_after1s", coords["cx"], coords["cy"])
-                time.sleep(3.0)
-                _turnstile_diag(sb, "click1_after4s", coords["cx"], coords["cy"])
-            next_click = time.time() + 12 + random.uniform(0, 2)
-        time.sleep(1.5)
+            print(f"🖱️ 第 {clicks} 次处理 Turnstile 验证框 (断开驱动 + 原生鼠标点击)...")
+            coords = click_turnstile(sb, hold=6.0)
+            if coords:
+                # 重连后轮询 token, 给挑战足够时间完成
+                poll_until = min(deadline, time.time() + 12)
+                while time.time() < poll_until:
+                    if turnstile_token(sb):
+                        print(f"✅ {tag}已通过(已获取 token)")
+                        return True
+                    time.sleep(1.0)
+                _turnstile_diag(sb, f"click{clicks}_failed", coords["cx"], coords["cy"])
+            # 失败后重置控件, 避免停留在 Verification failed 状态
+            res = reset_turnstile(sb)
+            print(f"🔄 已尝试重置 Turnstile: {res}")
+            time.sleep(2.0)
+            next_click = time.time() + random.uniform(1.5, 3.0)
+        time.sleep(1.0)
     ok = bool(turnstile_token(sb))
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
     return ok
@@ -487,7 +577,8 @@ def handle_turnstile(sb) -> bool:
 
 # 等待弹窗中的续期按钮解除 disabled (Turnstile 通过后前端回调解锁)
 RENEW_BTN_READY_JS = """
-var btns = document.querySelectorAll('button.btn-primary');
+var btns = document.querySelectorAll('div[role="dialog"] button.btn-primary, #renew-dialog button.btn-primary');
+if (!btns.length) btns = document.querySelectorAll('button.btn-primary');
 for (var i = 0; i < btns.length; i++) {
     var b = btns[i];
     if (b.disabled) continue;
@@ -905,25 +996,48 @@ def main():
             try:
                 sb.sleep(2)
                 sb.click(outer_renew_selector)
-                sb.sleep(15)  # 等待模态框加载，可能因网络因素加载慢
             except Exception as e:
                 print(f"❌ 点击外部按钮失败: {e}")
                 dump_debug(sb, "renew_outer_click_failed")
                 send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
                 return 1
 
-            # 处理弹窗中的 Turnstile (上游新逻辑: token 轮询 + 坐标点击 + cdp 兜底)
+            # 弹窗加载期间保持 WebDriver 断开，让 Turnstile 脚本在无驱动连接状态下加载
+            try:
+                time.sleep(0.5)
+                driver = sb.driver
+                is_cdp = bool(getattr(driver, "_is_using_cdp", False))
+                if _driver_connected(driver):
+                    if hasattr(driver, "disconnect"):
+                        driver.disconnect()
+                        print("🔌 弹窗加载期间断开 chromedriver (12s)...")
+                        time.sleep(12.0)
+                        if not is_cdp and hasattr(driver, "reconnect"):
+                            driver.reconnect(0.1)
+                            print("🔗 chromedriver 已重连")
+                        else:
+                            print("ℹ️ 保持 CDP 模式(WebDriver 断开)继续")
+                    else:
+                        sb.sleep(12)
+                else:
+                    print("ℹ️ chromedriver 已断开/CDP 模式, 等待弹窗加载 (12s)...")
+                    time.sleep(12.0)
+                    if not is_cdp and hasattr(driver, "connect"):
+                        driver.connect()
+                        print("🔗 chromedriver 已重连")
+                sb.sleep(3)
+            except Exception as e:
+                print(f"⚠️ 弹窗加载期间断开/等待失败: {e}")
+                try:
+                    if not getattr(sb.driver, "_is_using_cdp", False) and not _driver_connected(sb.driver):
+                        sb.driver.connect()
+                except Exception:
+                    pass
+
+            # 处理弹窗中的 Turnstile (断开驱动 + 原生点击 + token 轮询 + 重置重试)
             turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
             if wait_turnstile_present(sb):
                 turnstile_passed = handle_turnstile(sb)
-                if not turnstile_passed:
-                    print("❌ Turnstile 验证失败，尝试兜底点击...")
-                    try:
-                        sb.cdp.click_captcha()
-                        sb.sleep(4)
-                        turnstile_passed = bool(turnstile_token(sb))
-                    except Exception as e:
-                        print(f"⚠️ 兜底点击失败: {e}")
             else:
                 print("ℹ️ 未检测到 Turnstile")
 

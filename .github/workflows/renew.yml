@@ -46,7 +46,7 @@ jobs:
             echo "❌ 系统依赖安装失败"
             exit 1
           fi
-          pip install seleniumbase requests
+          pip install seleniumbase requests pyautogui
           for i in 1 2 3; do
             if seleniumbase install chromedriver; then
               break
