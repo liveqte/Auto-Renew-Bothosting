@@ -639,6 +639,36 @@ def _ts_state(sb, label):
     print(f"   [state:{label}] connected={_driver_connected(sb.driver)} "
           f"cdp={getattr(sb.driver, '_is_using_cdp', None)} {state}")
 
+def _fp_diag(sb):
+    try:
+        raw = js(sb, """
+            var out = {
+                ua: navigator.userAgent,
+                webdriver: navigator.webdriver,
+                platform: navigator.platform,
+                langs: navigator.languages,
+                hc: navigator.hardwareConcurrency,
+                dm: navigator.deviceMemory,
+                screen: [screen.width, screen.height, screen.availWidth, screen.availHeight, window.devicePixelRatio],
+                outer: [window.outerWidth, window.outerHeight, window.innerWidth, window.innerHeight],
+                tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || ''),
+                plugins: navigator.plugins ? navigator.plugins.length : -1,
+                chrome: !!window.chrome,
+                perm: (navigator.permissions ? 'yes' : 'no')
+            };
+            try {
+                var c = document.createElement('canvas');
+                var gl = c.getContext('webgl');
+                var ext = gl && gl.getExtension('WEBGL_debug_renderer_info');
+                out.webglVendor = ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : (gl ? gl.getParameter(gl.VENDOR) : null);
+                out.webglRenderer = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : (gl ? gl.getParameter(gl.RENDERER) : null);
+            } catch (e) { out.webglErr = String(e); }
+            return JSON.stringify(out);
+        """, "{}")
+        print(f"   [fp] {raw}")
+    except Exception as e:
+        print(f"   [fp] 失败: {e}")
+
 def _x11_diag(tag):
     if os.name == "nt":
         return
@@ -789,6 +819,7 @@ def solve_turnstile_debug(sb, timeout=120, tag="Turnstile", first_wait=6) -> boo
     print("ℹ️ [TS_DEBUG] 启用 Turnstile 多策略诊断")
     _install_cdp_console(sb)
     _ts_state(sb, "init")
+    _fp_diag(sb)
     time.sleep(first_wait)
     coords = _locate_turnstile(sb)
     if not coords:
