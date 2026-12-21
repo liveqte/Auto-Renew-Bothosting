@@ -817,7 +817,8 @@ def solve_turnstile_debug(sb, timeout=120, tag="Turnstile", first_wait=6) -> boo
         print(f"✅ {tag}已通过(已获取 token)")
         return True
     print("ℹ️ [TS_DEBUG] 启用 Turnstile 多策略诊断")
-    _install_cdp_console(sb)
+    if os.environ.get("TS_CDP_CONSOLE", "") == "1":
+        _install_cdp_console(sb)
     _ts_state(sb, "init")
     _fp_diag(sb)
     time.sleep(first_wait)
@@ -855,11 +856,13 @@ def solve_turnstile_debug(sb, timeout=120, tag="Turnstile", first_wait=6) -> boo
         _root_screenshot("debug_root_after_click.png")
     except Exception as e:
         print(f"   ⚠️ PyAutoGUI 尝试异常: {type(e).__name__}: {e}")
-    if _wait_token(sb, 8):
-        print(f"✅ {tag}已通过(已获取 token) [Attempt 1 PyAutoGUI]")
-        _ts_state(sb, "attempt1_ok")
-        return True
-    _ts_state(sb, "attempt1_failed")
+    for i in range(9):
+        if _wait_token(sb, 5):
+            print(f"✅ {tag}已通过(已获取 token) [Attempt 1 PyAutoGUI]")
+            _ts_state(sb, "attempt1_ok")
+            return True
+        _ts_state(sb, f"attempt1_wait{(i + 1) * 5}s")
+        _root_screenshot(f"debug_root_t{(i + 1) * 5}s.png")
     _turnstile_diag(sb, "debug_click1_failed", coords["cx"], coords["cy"])
     print(f"   [cdp-console] {_CDP_CONSOLE[-10:]}")
 
