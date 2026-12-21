@@ -62,6 +62,13 @@ jobs:
         run: |
           bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
+      - name: 🌐 启用 WARP 网络
+        continue-on-error: true
+        uses: fscarmen/warp-on-actions@v1.3
+        with:
+          stack: dual
+          mode: client
+
       - name: 🚀 运行续期脚本
         env:
           EMAIL: ${{ secrets.EMAIL }}
@@ -72,7 +79,7 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           TS_DEBUG: "1"
         run: |
-          TS_PROBE=1 xvfb-run --auto-servernum python3 app.py
+          IS_PROXY=false PROXY_SERVER= TS_PROBE=1 xvfb-run --auto-servernum python3 app.py
 
       - name: 📦 上传调试现场 (如生成)
         if: always()
