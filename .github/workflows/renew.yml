@@ -28,16 +28,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install requests PySocks playwright
-          pw_ok=0
-          for i in 1 2 3; do
-            if python -m playwright install firefox; then
-              pw_ok=1
-              break
-            fi
-            echo "第 $i/3 次 Playwright Firefox 安装失败, 60 秒后重试..."
-            Start-Sleep -Seconds 60
-          done
-          if ($pw_ok -ne "1") { echo "Playwright Firefox 安装失败"; exit 1 }
+          python -m playwright install firefox
 
       - name: ⚙ 设置代理 (sing-box)
         continue-on-error: true
