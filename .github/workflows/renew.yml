@@ -33,6 +33,8 @@ jobs:
       - name: ⚙ 设置代理 (sing-box)
         continue-on-error: true
         env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
           NODE_LINK: ${{ secrets.NODE_LINK }}
         run: python setup_proxy_win.py
 

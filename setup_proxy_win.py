@@ -20,6 +20,12 @@ from urllib.parse import unquote, urlsplit
 import requests
 
 try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+try:
     import socks  # noqa: F401  (PySocks，供 requests 使用 socks5h://)
 except Exception:
     pass
