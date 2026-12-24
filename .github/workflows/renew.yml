@@ -27,8 +27,7 @@ jobs:
         timeout-minutes: 15
         run: |
           python -m pip install --upgrade pip
-          pip install requests PySocks playwright
-          python -m playwright install firefox
+          pip install seleniumbase loguru pysocks requests
 
       - name: ⚙ 设置代理 (sing-box)
         continue-on-error: true
@@ -55,7 +54,8 @@ jobs:
         shell: bash
         run: |
           taskkill //F //IM sing-box.exe || true
-          taskkill //F //IM firefox.exe || true
+          taskkill //F //IM chromedriver.exe || true
+          taskkill //F //IM chrome.exe || true
           rm -f sing-box.exe sing-box-config.json sing-box.log sing-box.pid
 
       - name: 🧹 清理旧的工作流运行记录

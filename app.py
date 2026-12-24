@@ -4,7 +4,14 @@
 import os, re, sys, time, json, random, requests, subprocess
 import urllib.request, urllib.parse, urllib.error
 from datetime import datetime
-from playwright.sync_api import sync_playwright
+from seleniumbase import SB
+from selenium.webdriver.common.action_chains import ActionChains
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 # 环境变量配置(可以直接私库在双引号里填写)
 EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱,只用于通知使用，可随意填写
@@ -44,18 +51,15 @@ def sanitize_url(url: str) -> str:
 
 
 # 获取cookie到期时间
-def get_cookie_info(context, name):
+def get_cookie_info(sb, name):
     try:
-        cookies = context.cookies(BASE_URL)
+        cookies = sb.get_cookies()
     except Exception:
-        try:
-            cookies = context.cookies()
-        except Exception:
-            cookies = []
+        cookies = []
     for c in cookies:
         if c.get("name") == name:
             value = c.get("value")
-            expiry_ts = c.get("expires")
+            expiry_ts = c.get("expiry")
             expiry_dt = None
             try:
                 if expiry_ts and float(expiry_ts) > 0:
@@ -149,41 +153,82 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
     return "\n".join(lines)
 
 
-# ---------- 页面基础工具 (Playwright Firefox) ----------
-def js(page, script, default=None):
-    """在页面主世界执行脚本 (script 内可使用 return)"""
+# ---------- 页面基础工具 (SeleniumBase UC Chrome) ----------
+def js(sb, script, default=None):
+    """在页面主世界执行脚本 (script 内可使用 return)，兼容 CDP 模式"""
     try:
-        result = page.evaluate("(() => { " + script + " })()")
+        result = sb.execute_script(script)
         return default if result is None else result
     except Exception:
-        return default
+        try:
+            result = sb.cdp.evaluate("(function(){ " + script + " })()")
+            return default if result is None else result
+        except Exception:
+            return default
 
 
-def wait_document_ready(page, timeout=20) -> bool:
+def goto(sb, url, reconnect=4):
+    try:
+        sb.uc_open_with_reconnect(url, reconnect_time=reconnect)
+    except Exception as e:
+        print(f"⚠️ 打开页面异常({type(e).__name__}: {str(e)[:120]})，回退普通打开")
+        try:
+            sb.open(url)
+        except Exception as e2:
+            print(f"⚠️ 普通打开也失败: {type(e2).__name__}: {str(e2)[:120]}")
+
+
+def wait_document_ready(sb, timeout=20) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            state = js(page, "return document.readyState || '';", "")
+            state = js(sb, "return document.readyState || '';", "")
             if state == "complete":
                 return True
         except Exception:
             pass
-        page.wait_for_timeout(250)
+        time.sleep(0.25)
     return False
 
 
-def page_text(page) -> str:
+def page_text(sb) -> str:
     try:
-        return page.locator("body").inner_text(timeout=5000)
+        return js(sb, "return document.body ? (document.body.innerText || '') : '';", "") or ""
     except Exception:
         return ""
 
 
-def page_source(page) -> str:
+def page_source(sb) -> str:
     try:
-        return page.content()
+        return sb.get_page_source() or ""
     except Exception:
         return ""
+
+
+def real_click_element(sb, element) -> bool:
+    """真实点击元素，失败时回退 ActionChains / JS 点击"""
+    try:
+        sb.driver.execute_script(
+            "arguments[0].scrollIntoView({block:'center',inline:'nearest'});", element)
+        time.sleep(0.2)
+    except Exception:
+        pass
+    try:
+        element.click()
+        return True
+    except Exception:
+        pass
+    try:
+        ActionChains(sb.driver).move_to_element(element).pause(
+            random.uniform(0.2, 0.5)).click().perform()
+        return True
+    except Exception:
+        pass
+    try:
+        sb.driver.execute_script("arguments[0].click();", element)
+        return True
+    except Exception:
+        return False
 
 
 # ---------- Turnstile 处理 ----------
@@ -265,50 +310,74 @@ return 'no-turnstile-api';
 """
 
 
-def turnstile_token(page) -> str:
-    token = js(page, TURNSTILE_TOKEN_JS, "")
+def turnstile_token(sb) -> str:
+    token = js(sb, TURNSTILE_TOKEN_JS, "")
     return token if isinstance(token, str) else ""
 
 
 # Turnstile 脚本异步渲染，轮询等待组件出现
-def wait_turnstile_present(page, timeout=15) -> bool:
+def wait_turnstile_present(sb, timeout=15) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if js(page, TURNSTILE_EXISTS_JS, False):
+        if js(sb, TURNSTILE_EXISTS_JS, False):
             return True
-        page.wait_for_timeout(500)
+        time.sleep(0.5)
     return False
 
 
-def locate_turnstile(page, locate_timeout=10):
+def locate_turnstile(sb, locate_timeout=10):
     deadline = time.time() + locate_timeout
     while time.time() < deadline:
-        coords = js(page, TS_COORDS_JS, None)
+        coords = js(sb, TS_COORDS_JS, None)
         if coords:
             return coords
-        page.wait_for_timeout(500)
+        time.sleep(0.5)
     return None
 
 
-def reset_turnstile(page) -> str:
-    res = js(page, TURNSTILE_RESET_JS, "")
+def reset_turnstile(sb) -> str:
+    res = js(sb, TURNSTILE_RESET_JS, "")
     return res if isinstance(res, str) else str(res)
 
 
-def click_turnstile(page, coords):
-    """用 Playwright 浏览器级真实鼠标事件点击 Turnstile 复选框"""
-    x = float(coords["cx"])
-    y = float(coords["cy"])
+def cdp_click_turnstile(sb, coords) -> bool:
+    """通过 CDP 派发真实鼠标事件点击 Turnstile 复选框"""
+    try:
+        x = float(coords["cx"])
+        y = float(coords["cy"])
+    except Exception:
+        return False
     print(f"🎯 Turnstile 组件 ({coords.get('wx')},{coords.get('wy')} "
-          f"{coords.get('ww')}x{coords.get('wh')}) 视口({coords['cx']},{coords['cy']})")
-    page.mouse.move(x, y)
-    page.wait_for_timeout(250)
-    page.mouse.click(x, y)
-    print("🖱️ 已点击 Turnstile 复选框, 等待验证结果...")
+          f"{coords.get('ww')}x{coords.get('wh')}) 视口({int(x)},{int(y)})")
+    try:
+        for typ in ("mouseMoved", "mousePressed", "mouseReleased"):
+            sb.driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": typ, "x": x, "y": y, "button": "left",
+                "clickCount": 0 if typ == "mouseMoved" else 1,
+                "buttons": 1 if typ == "mousePressed" else 0,
+                "pointerType": "mouse",
+            })
+            time.sleep(0.06)
+        print("🖱️ 已点击 Turnstile 复选框, 等待验证结果...")
+        return True
+    except Exception as e:
+        print(f"⚠️ CDP 点击 Turnstile 异常: {type(e).__name__}: {str(e)[:160]}")
+        return False
 
 
-def solve_turnstile(page, timeout=100, tag="Turnstile", first_wait=6) -> bool:
-    if turnstile_token(page):
+def _selenium_click_turnstile(sb) -> bool:
+    """回退：用 SeleniumBase 自带的图形界面点击"""
+    try:
+        sb.uc_gui_click_captcha()
+        print("🖱️ 已通过 uc_gui_click_captcha 点击 Turnstile")
+        return True
+    except Exception as e:
+        print(f"⚠️ uc_gui_click_captcha 异常: {type(e).__name__}: {str(e)[:160]}")
+        return False
+
+
+def solve_turnstile(sb, timeout=100, tag="Turnstile", first_wait=6) -> bool:
+    if turnstile_token(sb):
         print(f"✅ {tag}已通过(已获取 token)")
         return True
 
@@ -316,41 +385,42 @@ def solve_turnstile(page, timeout=100, tag="Turnstile", first_wait=6) -> bool:
     next_click = time.time() + first_wait
     clicks = 0
     while time.time() < deadline:
-        if turnstile_token(page):
+        if turnstile_token(sb):
             print(f"✅ {tag}已通过(已获取 token)")
             return True
         if time.time() >= next_click:
             clicks += 1
             print(f"🖱️ 第 {clicks} 次处理 Turnstile 验证框...")
-            coords = locate_turnstile(page, locate_timeout=10)
+            coords = locate_turnstile(sb, locate_timeout=10)
+            clicked = False
             if coords:
-                try:
-                    click_turnstile(page, coords)
-                except Exception as e:
-                    print(f"⚠️ Turnstile 点击异常: {type(e).__name__}: {str(e)[:160]}")
+                clicked = cdp_click_turnstile(sb, coords)
+            if not clicked:
+                clicked = _selenium_click_turnstile(sb)
+            if clicked:
                 time.sleep(0.5)
                 poll_until = min(deadline, time.time() + 15)
                 while time.time() < poll_until:
-                    if turnstile_token(page):
+                    if turnstile_token(sb):
                         print(f"✅ {tag}已通过(已获取 token)")
                         return True
-                    page.wait_for_timeout(800)
+                    time.sleep(0.8)
                 print("⚠️ 本次点击后尚未获得 Turnstile token")
             else:
-                print("⚠️ 未找到 Turnstile 组件坐标")
-            res = reset_turnstile(page)
+                print("⚠️ 未找到 Turnstile 组件坐标且 GUI 点击失败")
+            res = reset_turnstile(sb)
             print(f"🔄 已尝试重置 Turnstile: {res}")
-            page.wait_for_timeout(2000)
+            time.sleep(2)
             next_click = time.time() + random.uniform(1.5, 3.0)
-        page.wait_for_timeout(500)
-    ok = bool(turnstile_token(page))
+        time.sleep(0.5)
+    ok = bool(turnstile_token(sb))
     print(f"{'✅' if ok else '❌'} {tag}{'已通过' if ok else '未通过'}")
     return ok
 
 
-def handle_turnstile(page) -> bool:
+def handle_turnstile(sb) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
-    return solve_turnstile(page, timeout=100, tag="Turnstile", first_wait=6)
+    return solve_turnstile(sb, timeout=100, tag="Turnstile", first_wait=6)
 
 
 # 等待弹窗中的续期按钮解除 disabled (Turnstile 通过后前端回调解锁)
@@ -369,40 +439,52 @@ return false;
 """
 
 
-def wait_enabled_renew_button(page, timeout=25) -> bool:
+def wait_enabled_renew_button(sb, timeout=25) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if js(page, RENEW_BTN_READY_JS, False):
+        if js(sb, RENEW_BTN_READY_JS, False):
             return True
-        page.wait_for_timeout(1000)
+        time.sleep(1)
     return False
 
 
-def find_outer_renew_control(page):
-    """查找账单页外部续期按钮; 返回 (可点击的 Locator, 冷却倒计时文本或 None, 按钮文本)"""
+def _visible_elements(sb, selector, limit=40):
+    try:
+        elements = sb.find_elements(selector)
+    except Exception:
+        return []
+    out = []
+    for el in elements[:limit]:
+        try:
+            if el.is_displayed():
+                out.append(el)
+        except Exception:
+            continue
+    return out
+
+
+def find_outer_renew_control(sb):
+    """查找账单页外部续期按钮; 返回 (可点击的 WebElement, 冷却倒计时文本或 None, 按钮文本)"""
     possible_selectors = [
-        'button:has-text("Renew")',
-        'a:has-text("Renew")',
-        '[role="button"]:has-text("Renew")',
+        'button',
+        'a',
+        '[role="button"]',
         '[class*="renew"]',
         '[class*="Renew"]',
     ]
+    seen = set()
     for selector in possible_selectors:
-        try:
-            loc = page.locator(selector)
-            count = min(loc.count(), 40)
-        except Exception:
-            continue
-        for i in range(count):
-            item = loc.nth(i)
+        for item in _visible_elements(sb, selector, limit=60):
             try:
-                if not item.is_visible():
-                    continue
-                button_text = (item.inner_text(timeout=1500) or "").strip()
+                button_text = (item.text or "").strip()
             except Exception:
                 continue
             if not button_text or len(button_text) > 200:
                 continue
+            key = (item.id, button_text)
+            if key in seen:
+                continue
+            seen.add(key)
             cooldown = find_cooldown(button_text)
             if cooldown:
                 return None, cooldown, button_text
@@ -411,30 +493,23 @@ def find_outer_renew_control(page):
     return None, None, None
 
 
-def click_modal_renew_button(page) -> bool:
+def click_modal_renew_button(sb) -> bool:
     """点击弹窗中的续期按钮 (等待 Turnstile 回调解锁后)"""
     selectors = [
         'div[role="dialog"] button.btn-primary:not([disabled])',
         '#renew-dialog button.btn-primary:not([disabled])',
         'button.btn-primary:not([disabled])',
-        'button:has-text("Renew for 4 days")',
+        'button',
     ]
     for selector in selectors:
-        try:
-            loc = page.locator(selector)
-            count = min(loc.count(), 10)
-        except Exception:
-            continue
-        for i in range(count):
-            item = loc.nth(i)
+        for item in _visible_elements(sb, selector, limit=10 if selector != 'button' else 60):
             try:
-                if not item.is_visible():
-                    continue
-                txt = (item.inner_text(timeout=1500) or "").strip()
+                txt = (item.text or "").strip()
                 if "renew" not in txt.lower():
                     continue
-                item.click(timeout=8000)
-                print(f"✅ 已点击续期按钮 ({selector})")
+                if not real_click_element(sb, item):
+                    continue
+                print(f"✅ 已点击续期按钮 ({selector}: {txt[:40]})")
                 return True
             except Exception as e:
                 print(f"续期按钮点击失败 ({selector}): {str(e)[:160]}")
@@ -515,21 +590,19 @@ def extract_expiry_date(page_source_text: str) -> str:
 
 
 # 优先从 DOM 的 st-meta 元素提取到期日期 (不依赖页面语言)
-def get_expiry_from_dom(page) -> str:
+def get_expiry_from_dom(sb) -> str:
     for selector in ['span.st-meta', '.st-meta', '[class*="st-meta"]']:
         try:
-            loc = page.locator(selector)
-            count = min(loc.count(), 20)
+            for el in sb.find_elements(selector)[:20]:
+                try:
+                    text = el.text or ""
+                except Exception:
+                    continue
+                match = re.search(ANY_DATE_RE, text)
+                if match:
+                    return normalize_any_date(match.group(1))
         except Exception:
-            continue
-        for i in range(count):
-            try:
-                text = loc.nth(i).inner_text(timeout=1500)
-            except Exception:
-                continue
-            match = re.search(ANY_DATE_RE, text or "")
-            if match:
-                return normalize_any_date(match.group(1))
+            pass
     return None
 
 
@@ -564,20 +637,20 @@ DISCORD_UA = (
 STATE_RE = re.compile(r"[?&]state=([^&]+)")
 
 
-def capture_discord_state(page) -> str:
+def capture_discord_state(sb) -> str:
     """打开 /login/discord，从落地页 URL 里提取本次会话的 state"""
     print("🔎 获取 Discord OAuth state...")
     try:
-        page.goto(f"{BASE_URL}/login/discord", wait_until="domcontentloaded", timeout=60000)
+        goto(sb, f"{BASE_URL}/login/discord", reconnect=4)
     except Exception as e:
         print(f"⚠️ 打开 Discord 登录入口异常: {type(e).__name__}")
     deadline = time.time() + 15
-    url = page.url
+    url = sb.get_current_url()
     while time.time() < deadline:
-        url = page.url
+        url = sb.get_current_url()
         if "discord.com" in url and STATE_RE.search(url):
             break
-        page.wait_for_timeout(500)
+        time.sleep(0.5)
 
     if "discord.com" not in url:
         print(f"⚠️ 未跳转到 Discord 相关页面，当前 URL：{sanitize_url(url)}")
@@ -663,11 +736,11 @@ def discord_authorize(state: str) -> str:
     return location
 
 
-def do_discord_login(page) -> bool:
+def do_discord_login(sb) -> bool:
     """通过 Discord Token 走完整 OAuth 流程登录 bot-hosting.net"""
     print("\n🔑 通过 Discord Token 登录...")
 
-    state = capture_discord_state(page)
+    state = capture_discord_state(sb)
     if not state:
         return False
 
@@ -677,14 +750,14 @@ def do_discord_login(page) -> bool:
 
     print("↩️ 携带授权码打开回调链接...")
     try:
-        page.goto(urllib.parse.urljoin(BASE_URL, location), wait_until="domcontentloaded", timeout=60000)
-        wait_document_ready(page, 15)
+        goto(sb, urllib.parse.urljoin(BASE_URL, location), reconnect=4)
+        wait_document_ready(sb, 15)
     except Exception as e:
         print(f"❌ 打开授权回调失败: {type(e).__name__}")
         return False
-    page.wait_for_timeout(3000)
+    sb.sleep(3)
 
-    url = page.url
+    url = sb.get_current_url()
 
     if "/error/banned" in url:
         print("🚫 账号已被封禁")
@@ -694,38 +767,38 @@ def do_discord_login(page) -> bool:
         print(f"❌ 回调后未跳转至 bot-hosting.net，当前 URL：{sanitize_url(url)}")
         return False
 
-    body_text = page_text(page).lower()
+    body_text = page_text(sb).lower()
     if "fraud" in body_text:
         print("🚫 触发风控（fraud attempt），可能是 IP 被拦截")
         return False
 
     for _ in range(30):
-        url = page.url
+        url = sb.get_current_url()
         path = urllib.parse.urlparse(url).path
         if "bot-hosting.net" in url and path != "/login" and not path.startswith("/login/discord"):
             print(f"✅ Discord OAuth 登录成功！当前页面：{sanitize_url(url)}")
             return True
-        page.wait_for_timeout(500)
+        time.sleep(0.5)
 
     print(f"❌ 登录超时或未跳转成功，最终停留在：{sanitize_url(url)}")
     return False
 
 
 # 读取账单页的完整文本(text+source)并提取到期日期/冷却/下次可续期时间
-def read_billings_state(page):
-    combined = page_text(page) + "\n" + page_source(page)
-    expiry = get_expiry_from_dom(page) or extract_expiry_date(combined)
+def read_billings_state(sb):
+    combined = page_text(sb) + "\n" + page_source(sb)
+    expiry = get_expiry_from_dom(sb) or extract_expiry_date(combined)
     cooldown = find_cooldown(combined)
     m = RENEWAL_OPENS_RE.search(combined)
     opens_at = m.group(1)[:16].replace('T', ' ') if m else None
     return combined, expiry, cooldown, opens_at
 
 
-def wait_billings_loaded(page, timeout=15):
+def wait_billings_loaded(sb, timeout=15):
     """等待账单页主要内容/按钮渲染完成"""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        ready = js(page, """
+        ready = js(sb, """
             if (document.readyState !== 'complete') return false;
             var txt = document.body ? (document.body.innerText || '') : '';
             if (!txt) return false;
@@ -733,7 +806,7 @@ def wait_billings_loaded(page, timeout=15):
         """, False)
         if ready:
             return True
-        page.wait_for_timeout(500)
+        time.sleep(0.5)
     return False
 
 
@@ -745,7 +818,6 @@ def main():
 
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
     PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
-    HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
 
     if IS_PROXY:
         print(f"🔗 挂载代理: {PROXY_SERVER}")
@@ -761,33 +833,40 @@ def main():
     global _LOGIN_METHOD
     _LOGIN_METHOD = "SESSION_TOKEN"
 
-    launch_kwargs = {
-        "headless": HEADLESS,
-        # Firefox 默认在自动化下暴露 navigator.webdriver=true, 会被 Turnstile 判定为机器人
-        "firefox_user_prefs": {"dom.webdriver.enabled": False},
+    chromium_args = (
+        "--disable-blink-features=AutomationControlled,"
+        "--no-sandbox,--disable-dev-shm-usage,"
+        "--window-size=1920,1080"
+    )
+    sb_kwargs = {
+        "uc": True,
+        "xvfb": True,
+        "headed": True,
+        "incognito": True,
+        "headless": False,
+        "locale_code": "en-US",
+        "chromium_arg": chromium_args,
     }
     if IS_PROXY:
-        launch_kwargs["proxy"] = {"server": PROXY_SERVER}
+        sb_kwargs["proxy"] = PROXY_SERVER
 
-    with sync_playwright() as p:
-        browser = p.firefox.launch(**launch_kwargs)
-        context = browser.new_context(viewport=None, locale="en-US")
-        context.add_init_script(
-            "try { Object.defineProperty(Navigator.prototype, 'webdriver', {get: () => false}); } catch (e) {}"
-        )
-        page = context.new_page()
-        page.set_default_timeout(15000)
-        page.set_default_navigation_timeout(60000)
+    with SB(**sb_kwargs) as sb:
         try:
-            return run_flow(page, context, IS_PROXY)
-        finally:
+            sb.driver.set_window_rect(0, 0, 1920, 1080)
+        except Exception:
+            pass
+        try:
+            return run_flow(sb, IS_PROXY)
+        except Exception as e:
+            print(f"🔥 流程崩溃: {type(e).__name__}: {str(e)[:300]}")
             try:
-                browser.close()
+                sb.save_screenshot("crash.png")
             except Exception:
                 pass
+            return 1
 
 
-def run_flow(page, context, IS_PROXY):
+def run_flow(sb, IS_PROXY):
     global _LOGIN_METHOD
     login_ok = False
 
@@ -795,25 +874,31 @@ def run_flow(page, context, IS_PROXY):
     if SESSION_TOKEN:
         print("🚀 启动浏览器...")
         try:
-            page.goto(f"{BASE_URL}/", wait_until="domcontentloaded", timeout=60000)
-            wait_document_ready(page, 20)
-            page.wait_for_timeout(2000)
+            goto(sb, f"{BASE_URL}/", reconnect=4)
+            wait_document_ready(sb, 20)
+            sb.sleep(2)
 
             print("📝 注入 Cookie...")
-            cookies_to_add = [
-                {"name": name, "value": value, "domain": "bot-hosting.net", "path": "/"}
-                for name, value in COOKIES.items() if value
-            ]
-            if cookies_to_add:
-                context.add_cookies(cookies_to_add)
+            for name, value in COOKIES.items():
+                if not value:
+                    continue
+                try:
+                    sb.add_cookie({
+                        "name": name,
+                        "value": value,
+                        "domain": "bot-hosting.net",
+                        "path": "/",
+                    })
+                except Exception as e:
+                    print(f"⚠️ 注入 Cookie 失败 {name}: {type(e).__name__}: {str(e)[:120]}")
 
             print(f"🌐 访问 {BASE_URL}/dash/billings ...")
-            page.goto(f"{BASE_URL}/dash/billings", wait_until="domcontentloaded", timeout=60000)
-            wait_document_ready(page, 20)
-            wait_billings_loaded(page, 15)
-            page.wait_for_timeout(2000)
-            current_url = page.url
-            current_title = page.title()
+            goto(sb, f"{BASE_URL}/dash/billings", reconnect=4)
+            wait_document_ready(sb, 20)
+            wait_billings_loaded(sb, 15)
+            sb.sleep(2)
+            current_url = sb.get_current_url()
+            current_title = sb.get_title()
             print(f"📝 当前URL: {sanitize_url(current_url)}, Title: {current_title}")
 
             # 站点路由已从 /a/billings 迁移到 /dash/billings, 断言用通用 billings 路径
@@ -829,15 +914,15 @@ def run_flow(page, context, IS_PROXY):
     if not login_ok and DC_TOKEN:
         _LOGIN_METHOD = "Discord Token"
         print("\n🔄 SESSION_TOKEN 登录失败或未配置，尝试 Discord OAuth 登录...")
-        if do_discord_login(page):
+        if do_discord_login(sb):
             print(f"🌐 访问 {BASE_URL}/dash/billings ...")
             try:
-                page.goto(f"{BASE_URL}/dash/billings", wait_until="domcontentloaded", timeout=60000)
-                wait_document_ready(page, 20)
-                wait_billings_loaded(page, 15)
-                page.wait_for_timeout(2000)
-                current_url = page.url
-                current_title = page.title()
+                goto(sb, f"{BASE_URL}/dash/billings", reconnect=4)
+                wait_document_ready(sb, 20)
+                wait_billings_loaded(sb, 15)
+                sb.sleep(2)
+                current_url = sb.get_current_url()
+                current_title = sb.get_title()
                 print(f"📝 当前URL: {sanitize_url(current_url)}, Title: {current_title}")
 
                 if "billings" in current_url.lower():
@@ -863,8 +948,8 @@ def run_flow(page, context, IS_PROXY):
         print("ℹ️ 本次使用 Discord OAuth 登录，新的 SESSION_TOKEN 将自动更新到 Secrets")
 
     # 提取当前到期日期 (DOM st-meta 优先 + 页面全文/后端数据兜底)
-    page.wait_for_timeout(3000)
-    page_content, current_expiry, current_cooldown, opens_at = read_billings_state(page)
+    sb.sleep(3)
+    page_content, current_expiry, current_cooldown, opens_at = read_billings_state(sb)
     if current_expiry:
         print(f"📅 当前到期日期: {current_expiry}")
     else:
@@ -873,7 +958,7 @@ def run_flow(page, context, IS_PROXY):
         print(f"ℹ️ 页面当前冷却状态: {current_cooldown}")
 
     # 寻找外部续期按钮
-    outer_renew_loc, outer_cooldown, outer_text = find_outer_renew_control(page)
+    outer_renew_loc, outer_cooldown, outer_text = find_outer_renew_control(sb)
     countdown_text = outer_cooldown
     if countdown_text:
         print(f"⏳ 续期冷却中, 未到续期时间: '{outer_text.strip()}'")
@@ -887,8 +972,9 @@ def run_flow(page, context, IS_PROXY):
     if outer_renew_loc is not None:
         print("🔄 点击外部续期按钮，等待验证窗口...")
         try:
-            page.wait_for_timeout(500)
-            outer_renew_loc.click(timeout=8000)
+            sb.sleep(0.5)
+            if not real_click_element(sb, outer_renew_loc):
+                raise RuntimeError("元素点击失败")
         except Exception as e:
             print(f"❌ 点击外部按钮失败: {str(e)[:200]}")
             send_telegram_message(format_notification("❌ 续期失败", error="点击外部续期按钮出错"))
@@ -896,8 +982,8 @@ def run_flow(page, context, IS_PROXY):
 
         # 等待弹窗中的 Turnstile 组件加载
         turnstile_passed = True  # 未检测到 Turnstile 时视为无需验证
-        if wait_turnstile_present(page, timeout=20):
-            turnstile_passed = handle_turnstile(page)
+        if wait_turnstile_present(sb, timeout=20):
+            turnstile_passed = handle_turnstile(sb)
         else:
             print("ℹ️ 未检测到 Turnstile")
 
@@ -908,29 +994,29 @@ def run_flow(page, context, IS_PROXY):
 
         # 点击续期按钮 (等待 Turnstile 回调解锁按钮, 上游新选择器优先, 文本选择器兜底)
         print("⏳ 等待续期按钮可用并点击...")
-        if not wait_enabled_renew_button(page, timeout=25):
+        if not wait_enabled_renew_button(sb, timeout=25):
             print("⚠️ 等待续期按钮解除禁用超时, 仍尝试点击...")
 
-        if not click_modal_renew_button(page):
+        if not click_modal_renew_button(sb):
             print("❌ 未能点击续期按钮，脚本退出")
             send_telegram_message(format_notification("❌ 续期失败", error="未能点击续期按钮"))
             return 1
 
         print("⏳ 等待新的过期时间...")
-        page.wait_for_timeout(6000)
+        sb.sleep(6)
 
         # 提取新的到期日期和冷却倒计时
-        new_page, new_expiry, new_cooldown, _ = read_billings_state(page)
+        new_page, new_expiry, new_cooldown, _ = read_billings_state(sb)
 
         # 兜底: 刷新页面再读一次 (有些前端需要刷新后才显示新的到期时间)
         if not new_cooldown and not (new_expiry and new_expiry != current_expiry):
             print("🔄 首次读取未见变化, 刷新页面重新确认...")
             try:
-                page.reload(wait_until="domcontentloaded", timeout=60000)
-                wait_document_ready(page, 20)
-                wait_billings_loaded(page, 15)
-                page.wait_for_timeout(3000)
-                new_page, new_expiry2, new_cooldown, _ = read_billings_state(page)
+                goto(sb, f"{BASE_URL}/dash/billings", reconnect=3)
+                wait_document_ready(sb, 20)
+                wait_billings_loaded(sb, 15)
+                sb.sleep(3)
+                new_page, new_expiry2, new_cooldown, _ = read_billings_state(sb)
                 if new_expiry2:
                     new_expiry = new_expiry2
             except Exception as e:
@@ -1003,7 +1089,7 @@ def run_flow(page, context, IS_PROXY):
 
     # 更新SESSION_TOKEN
     print("🔄 检查 SESSION_TOKEN 是否需要更新")
-    new_token, token_expiry = get_cookie_info(context, "session_token")
+    new_token, token_expiry = get_cookie_info(sb, "session_token")
     old_token = SESSION_TOKEN
 
     if should_update_cookie(new_token, old_token, token_expiry):
