@@ -7,7 +7,10 @@ on:
 
 jobs:
   Renew-bot:
-    runs-on: ubuntu-latest
+    # Linux Chromium/Firefox 在 Xvfb 下会被 Turnstile 拒绝（600010 / 无 token）；
+    # Windows 桌面环境可正常通过，同时保留 NODE_LINK 代理出口设置。
+    runs-on: windows-latest
+    timeout-minutes: 40
     permissions:
       actions: write
       contents: read
@@ -20,75 +23,51 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: 🛠️ 安装系统依赖和 Python 依赖
-        timeout-minutes: 25
+      - name: 🛠️ 安装 Python 依赖
+        timeout-minutes: 15
         run: |
-          # GitHub runner 偶发 DNS 故障: Temporary failure resolving 'azure.archive.ubuntu.com'
-          # 1) 检测 ubuntu 镜像域名解析, 异常时切换公共 DNS
-          if ! getent hosts azure.archive.ubuntu.com archive.ubuntu.com security.ubuntu.com > /dev/null 2>&1; then
-            echo "⚠️ 检测到 ubuntu 镜像域名解析异常, 切换公共 DNS"
-            printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' | sudo tee /etc/resolv.conf > /dev/null
-          fi
-          # 2) 避开 Azure 内部镜像, 改用官方公共源 (noble 的 deb822 源走 mirror+file 重写)
-          sudo sed -i 's|mirror+file:/etc/apt/apt-mirrors.txt|https://archive.ubuntu.com/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
-          # 3) 更新索引并安装, 失败自动重试
-          apt_ok=0
-          for i in 1 2 3; do
-            if sudo apt-get update -o Acquire::Retries=5 \
-              && sudo apt-get install -y xvfb x11-utils fonts-noto-cjk jq wget; then
-              apt_ok=1
-              break
-            fi
-            echo "⚠️ 第 $i/3 次 apt 安装失败, 60 秒后重试..."
-            sleep 60
-          done
-          if [ "$apt_ok" != "1" ]; then
-            echo "❌ 系统依赖安装失败"
-            exit 1
-          fi
+          python -m pip install --upgrade pip
           pip install requests PySocks playwright
           pw_ok=0
           for i in 1 2 3; do
-            if python3 -m playwright install --with-deps firefox; then
+            if python -m playwright install firefox; then
               pw_ok=1
               break
             fi
-            echo "⚠️ 第 $i/3 次 Playwright Firefox 安装失败, 60 秒后重试..."
-            sleep 60
+            echo "第 $i/3 次 Playwright Firefox 安装失败, 60 秒后重试..."
+            Start-Sleep -Seconds 60
           done
-          if [ "$pw_ok" != "1" ]; then
-            echo "❌ Playwright Firefox 安装失败"
-            exit 1
-          fi
+          if ($pw_ok -ne "1") { echo "Playwright Firefox 安装失败"; exit 1 }
 
       - name: ⚙ 设置代理 (sing-box)
         continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
-        run: |
-          bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
+        run: python setup_proxy_win.py
 
       - name: 🚀 运行续期脚本
         env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
           EMAIL: ${{ secrets.EMAIL }}
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
           DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
           SESSION_TOKEN: ${{ secrets.SESSION_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: |
-          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 app.py
+        run: python app.py
 
       - name: 🧽 清理进程和临时文件
         if: always()
+        shell: bash
         run: |
-          pkill -f sing-box || true
-          pkill -f firefox || true
-          pkill -f Xvfb || true
-          rm -f sing-box sing-box-config.json sing-box.log
+          taskkill //F //IM sing-box.exe || true
+          taskkill //F //IM firefox.exe || true
+          rm -f sing-box.exe sing-box-config.json sing-box.log sing-box.pid
 
       - name: 🧹 清理旧的工作流运行记录
         if: always()
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
